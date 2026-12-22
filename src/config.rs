@@ -235,22 +235,76 @@ pub fn resolved_config_path() -> PathBuf {
     resolve_config_path_from(CONFIG_PATH_OVERRIDE.get(), xdg.as_deref(), &home)
 }
 
-/// Parse and validate without repairing the input or touching global state.
-fn parse_config(content: &str) -> Result<Config, Vec<String>> {
-    if !content
-        .lines()
-        .map(str::trim)
-        .any(|s| !s.is_empty() && !s.starts_with('#'))
-    {
-        return Err(vec!["empty configuration".to_owned()]);
+struct Parsed {
+    config: Config,
+    enabled_span: Option<std::ops::Range<usize>>,
+}
+
+/// Serde also accepts positional arrays for defaultable structs. Configuration
+/// sections must be tables so a malformed section can never silently enable
+/// mouse control or be indexed as a table by the toggle writer.
+fn decode(content: &str) -> Result<Parsed, Vec<String>> {
+    let doc = toml_edit::ImDocument::parse(content).map_err(|e| vec![e.to_string()])?;
+    if doc.as_table().is_empty() {
+        return Err(vec!["empty configuration".into()]);
     }
-    let config: Config = toml::from_str(content).map_err(|e| vec![e.to_string()])?;
+    for (name, item) in doc.iter() {
+        if !item.is_table_like() {
+            return Err(vec![format!("{name} must be a table")]);
+        }
+    }
+    let mouse = doc.as_table().get("mouse");
+    if let Some(profiles) = mouse.and_then(|m| m.get("profiles")) {
+        if !profiles.is_array() && !profiles.is_array_of_tables() {
+            return Err(vec!["mouse.profiles must be an array of tables".into()]);
+        }
+        let mut i = 0usize;
+        while let Some(profile) = profiles.get(i) {
+            if !profile.is_table_like() {
+                return Err(vec![format!("mouse.profiles[{i}] must be a table")]);
+            }
+            if let Some(pointer) = profile.get("pointer")
+                && !pointer.is_table_like()
+            {
+                return Err(vec![format!("mouse.profiles[{i}].pointer must be a table")]);
+            }
+            i += 1;
+        }
+    }
+    let enabled_span = mouse
+        .and_then(|s| s.get("enabled"))
+        .and_then(toml_edit::Item::span);
+    let config = Config::deserialize(toml_edit::de::Deserializer::from(doc))
+        .map_err(|e| vec![e.to_string()])?;
     let errors = config.validate();
     if errors.is_empty() {
-        Ok(config)
+        Ok(Parsed {
+            config,
+            enabled_span,
+        })
     } else {
         Err(errors)
     }
+}
+
+#[cfg(test)]
+fn parse_config(content: &str) -> Result<Config, Vec<String>> {
+    decode(content).map(|parsed| parsed.config)
+}
+
+fn parse_at(path: &Path, text: &str) -> Result<Parsed, Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let parsed = decode(text)?;
+    let log = parsed.config.logging.file_path.as_str();
+    if !matches!(log, "" | "stdout" | "-")
+        && let (Ok(cfg), Ok(out)) = (path.metadata(), fs::metadata(log))
+        && (cfg.dev(), cfg.ino()) == (out.dev(), out.ino())
+    {
+        return Err(vec![
+            "logging.file_path points to the configuration file".into(),
+        ]);
+    }
+    Ok(parsed)
 }
 
 fn read_error(path: &Path, e: std::io::Error) -> Vec<String> {
@@ -272,23 +326,22 @@ fn read_text(path: &Path) -> io::Result<String> {
 
 pub(crate) fn read_config(path: &Path) -> Result<Config, Vec<String>> {
     let text = read_text(path).map_err(|e| read_error(path, e))?;
-    parse_config(&text)
+    parse_at(path, &text).map(|parsed| parsed.config)
 }
 
-fn update_enabled(content: &str, enabled: bool) -> Result<String, Vec<String>> {
-    let _ = parse_config(content)?;
-    let doc = toml_edit::ImDocument::parse(content).map_err(|e| vec![e.to_string()])?;
-    if let Some(range) = doc
-        .as_table()
-        .get("mouse")
-        .and_then(|s| s.get("enabled"))
-        .and_then(toml_edit::Item::span)
-    {
+fn update_enabled(
+    content: &str,
+    enabled: bool,
+    span: Option<std::ops::Range<usize>>,
+) -> Result<String, Vec<String>> {
+    if let Some(range) = span {
         let mut updated = content.to_owned();
         updated.replace_range(range, if enabled { "true" } else { "false" });
         return Ok(updated);
     }
-    let mut doc = doc.into_mut();
+    let mut doc = content
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| vec![e.to_string()])?;
     if !doc.contains_key("mouse") {
         doc["mouse"] = toml_edit::table();
     }
@@ -351,7 +404,7 @@ fn atomic_save(path: &Path, content: &str, original: Option<&str>) -> io::Result
 
 fn initialize(path: &Path) -> Result<Config, Vec<String>> {
     match read_text(path) {
-        Ok(text) => parse_config(&text),
+        Ok(text) => parse_at(path, &text).map(|parsed| parsed.config),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let cfg = Config::default();
             let text = toml::to_string_pretty(&cfg).map_err(|e| vec![e.to_string()])?;
@@ -365,17 +418,21 @@ fn initialize(path: &Path) -> Result<Config, Vec<String>> {
     }
 }
 
-fn persist_enabled(path: &Path, enabled: bool) -> Result<(), Vec<String>> {
+fn persist_enabled(path: &Path, enabled: bool) -> Result<MouseSection, Vec<String>> {
     // Preserve a symlink used by a dotfile manager. A broken or missing
     // target is an error on a toggle, not a request for a new configuration.
     let target = fs::canonicalize(path).map_err(|e| read_error(path, e))?;
     let before = read_text(&target).map_err(|e| read_error(path, e))?;
-    let after = update_enabled(&before, enabled)?;
+    let parsed = parse_at(&target, &before)?;
+    let after = update_enabled(&before, enabled, parsed.enabled_span)?;
     if after != before {
         atomic_save(&target, &after, Some(&before))
             .map_err(|e| vec![format!("write {}: {e}", path.display())])?;
     }
-    Ok(())
+    Ok(MouseSection {
+        enabled,
+        ..parsed.config.mouse
+    })
 }
 
 static STARTUP_ERRORS: OnceLock<Vec<String>> = OnceLock::new();
@@ -398,17 +455,11 @@ pub(crate) fn startup_errors() -> &'static [String] {
 
 fn reload_candidate(path: &Path, was_enabled: bool) -> Result<Config, Vec<String>> {
     let text = read_text(path).map_err(|e| read_error(path, e))?;
-    let mut next = parse_config(&text)?;
-    if !was_enabled && next.mouse.enabled {
-        // Saving just the first sections of a file is valid TOML. Require an
-        // explicit opt-in before a reload can start interception.
-        let doc = toml_edit::ImDocument::parse(&text).map_err(|e| vec![e.to_string()])?;
-        next.mouse.enabled = doc
-            .as_table()
-            .get("mouse")
-            .and_then(|m| m.get("enabled"))
-            .and_then(toml_edit::Item::as_bool)
-            .unwrap_or(false);
+    let parsed = parse_at(path, &text)?;
+    let mut next = parsed.config;
+    // A partial file can be valid TOML. Only an explicit opt-in may restart interception.
+    if !was_enabled && parsed.enabled_span.is_none() {
+        next.mouse.enabled = false;
     }
     Ok(next)
 }
@@ -428,12 +479,19 @@ pub(crate) fn reload_config() -> Result<(), Vec<String>> {
 }
 
 pub(crate) fn set_enabled_and_persist(enabled: bool) -> Result<(), Vec<String>> {
-    let result = persist_enabled(&resolved_config_path(), enabled);
-    // A broken file must never prevent a user from disabling interception.
-    if result.is_ok() || !enabled {
-        CONFIG.write().unwrap().mouse.enabled = enabled;
+    match persist_enabled(&resolved_config_path(), enabled) {
+        Ok(mouse) => {
+            CONFIG.write().unwrap().mouse = mouse;
+            Ok(())
+        }
+        Err(errors) => {
+            // A broken file must never prevent a user from disabling interception.
+            if !enabled {
+                CONFIG.write().unwrap().mouse.enabled = false;
+            }
+            Err(errors)
+        }
     }
-    result
 }
 
 #[cfg(test)]
@@ -799,6 +857,13 @@ line_height = 24
         let dir = TestDir::new();
         let path = dir.0.join("input.toml");
         let cases: &[&[u8]] = &[
+            b"mouse=[]",
+            b"i18n=[]",
+            b"logging=[]",
+            b"mouse.profiles=[[]]",
+            b"mouse.profiles=[{pointer=[]}]",
+            b"mouse.profiles={}",
+            b"mouse.max_scroll_age_ms=10000",
             b"\xff\xfe\xfc123",
             b"",
             b" \n # only a comment",
@@ -853,7 +918,9 @@ line_height = 24
         let text = "# true\r\n[mouse] # enabled\r\nenabled  = false   # test\r\n[[mouse.profiles]]\r\nline_count = 9\r\n";
         fs::write(&path, text).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        persist_enabled(&link, true).unwrap();
+        let enabled = persist_enabled(&link, true).unwrap();
+        assert!(enabled.enabled);
+        assert_eq!(enabled.profiles[0].line_count, Some(9));
         assert!(link.is_symlink());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -871,13 +938,14 @@ line_height = 24
     #[test]
     fn toggle_supports_inline_dotted_and_missing_keys() {
         for text in [
+            "mouse.profiles=[{device_vendor_id=42,pointer={disable_acceleration=true}}] # hello",
             "mouse = { enabled = true } # hello",
             "mouse.enabled = true # hello",
             "mouse = { modifier_delay_ms = 1 } # hello",
             "[logging] # hello\nlevel='info'",
             "[[mouse.profiles]] # hello\nline_count=7",
         ] {
-            let updated = update_enabled(text, false).unwrap();
+            let updated = update_enabled(text, false, decode(text).unwrap().enabled_span).unwrap();
             assert!(updated.contains("# hello"));
             assert!(!parse_config(&updated).unwrap().mouse.enabled, "{updated}");
         }
@@ -898,5 +966,23 @@ line_height = 24
     #[test]
     fn bundled_example_loads() {
         assert!(parse_config(include_str!("../config.toml")).is_ok());
+    }
+
+    #[test]
+    fn log_file_must_not_alias_configuration() {
+        let dir = TestDir::new();
+        let file = dir.0.join("config.toml");
+        let alias = dir.0.join("log");
+        let text = format!(
+            "[logging]\nfile_path='{}'\n[mouse]\nenabled=false",
+            alias.display()
+        );
+        fs::write(&file, &text).unwrap();
+        fs::hard_link(&file, &alias).unwrap();
+        assert!(initialize(&file).is_err());
+        assert!(read_config(&file).is_err());
+        assert!(persist_enabled(&file, true).is_err());
+        assert!(reload_candidate(&file, false).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
     }
 }

@@ -169,6 +169,12 @@ impl Outputs {
             SinkTarget::ExplicitFile(path) => path.clone(),
             SinkTarget::DefaultFile => default_log_file_path(),
         };
+        // Opening a named pipe for writing can block the app's main thread
+        // indefinitely when no reader is attached.
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_fifo()) {
+            return Err(format!("cannot use a named pipe as a log file: {path}"));
+        }
         let file = OpenOptions::new()
             .create(true)
             .append(true)
