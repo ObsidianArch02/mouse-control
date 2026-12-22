@@ -1,8 +1,5 @@
-use crate::ffi::has_accessibility_permission;
-use crate::log_info;
 use objc2::runtime::{AnyObject, Sel};
 use std::ffi::c_void;
-use std::time::Duration;
 
 pub(crate) type CGEventRef = *mut c_void;
 pub(crate) type CGEventTapProxy = *mut c_void;
@@ -231,68 +228,6 @@ unsafe extern "C" {
     pub(crate) static kCGWindowLayer: CFStringRef;
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) static kCGWindowAlpha: CFStringRef;
-}
-
-const RETRY_INTERVAL: Duration = Duration::from_secs(3);
-const RETRY_MAX: u32 = 40;
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn create_tap_with_retry(
-    location: i32,
-    placement: i32,
-    options: u32,
-    mask: CGEventMask,
-    callback: CGEventTapCallBack,
-    user_info: *mut c_void,
-    log_name: &str,
-    cancel: Option<&'static std::sync::atomic::AtomicBool>,
-) -> Option<CFMachPortRef> {
-    let mut tap = unsafe { CGEventTapCreate(location, placement, options, mask, callback, user_info) };
-
-    if tap.is_null() {
-        log_info!(
-            "[{}] No Accessibility permission yet; event tap will retry every {:?} up to {} times (~{}s).",
-            log_name,
-            RETRY_INTERVAL,
-            RETRY_MAX,
-            RETRY_INTERVAL.as_secs() * RETRY_MAX as u64
-        );
-        let mut granted = false;
-        for _ in 0..RETRY_MAX {
-            std::thread::sleep(RETRY_INTERVAL);
-
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                log_info!("[{}] Event tap cancelled by stop request.", log_name);
-                return None;
-            }
-            if has_accessibility_permission() {
-                tap = unsafe {
-                    CGEventTapCreate(location, placement, options, mask, callback, user_info)
-                };
-                if !tap.is_null() {
-                    granted = true;
-                    break;
-                }
-            }
-        }
-        if granted {
-            log_info!(
-                "[{}] Accessibility permission granted; event tap created.",
-                log_name
-            );
-        } else {
-            log_info!(
-                "[{}] Event tap retry exhausted ({}x). Disabled until restart. \
-                 Grant Accessibility in System Settings and relaunch; if a mouse-control entry \
-                 from a previous build is still listed, remove it first.",
-                log_name,
-                RETRY_MAX
-            );
-            return None;
-        }
-    }
-
-    Some(tap)
 }
 
 #[link(name = "IOKit", kind = "framework")]

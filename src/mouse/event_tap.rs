@@ -18,7 +18,9 @@ use crate::mouse::scrolling::{compute_continuous_delta, compute_delta, ScrollMod
 use crate::{log_debug, log_info};
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Condvar};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use std::thread;
 
 const K_CG_EVENT_OTHER_MOUSE_DOWN: CGEventType = 25;
@@ -289,7 +291,7 @@ unsafe extern "C" fn mouse_event_tap_callback(
         {
             buttons::release_all();
             SCROLL_GATE.with(|c| c.set(ScrollDropGate::new()));
-            if !STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+            if !CONTROLLER.stopped() {
                 let tap = CURRENT_TAP.with(|c| c.get());
                 if !tap.is_null() {
                     let now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -322,7 +324,7 @@ unsafe extern "C" fn mouse_event_tap_callback(
             }
             return event;
         }
-        if event.is_null() {
+        if event.is_null() || CONTROLLER.stopped() {
             return event;
         }
 
@@ -527,28 +529,122 @@ unsafe extern "C" fn mouse_event_tap_callback(
     }
 }
 
-struct RunLoopMutex(Mutex<Option<ffi::CFRunLoopRef>>);
-unsafe impl Send for RunLoopMutex {}
-unsafe impl Sync for RunLoopMutex {}
+const RETRY_INTERVAL: Duration = Duration::from_secs(3);
+const RETRY_MAX: u32 = 40;
 
-static RUNLOOP: OnceLock<RunLoopMutex> = OnceLock::new();
-
-fn runloop_static() -> &'static Mutex<Option<ffi::CFRunLoopRef>> {
-    &RUNLOOP.get_or_init(|| RunLoopMutex(Mutex::new(None))).0
+struct Wake {
+    runloop: ffi::CFRunLoopRef,
+    source: ffi::CFRunLoopSourceRef,
 }
 
-static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// The tap thread owns both objects until it unpublishes them under the same
+// lock. Other threads can only signal the source and wake the run loop.
+unsafe impl Send for Wake {}
+
+struct Controller {
+    stopped: AtomicBool,
+    wake: Mutex<Option<Wake>>,
+    cancelled: Condvar,
+}
+
+impl Controller {
+    const fn new() -> Self {
+        Self { stopped: AtomicBool::new(false), wake: Mutex::new(None), cancelled: Condvar::new() }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn stop(&self) {
+        let wake = self.wake.lock().unwrap();
+        self.stopped.store(true, Ordering::Release);
+        self.cancelled.notify_all();
+        if let Some(wake) = &*wake {
+            // A signal remains pending even if the worker has not entered
+            // CFRunLoopRun yet. A direct CFRunLoopStop can be lost here.
+            unsafe {
+                ffi::CFRunLoopSourceSignal(wake.source);
+                ffi::CFRunLoopWakeUp(wake.runloop);
+            }
+        }
+    }
+
+    fn wait_to_retry(&self, duration:Duration) -> bool {
+        let _result = self.cancelled.wait_timeout_while(
+            self.wake.lock().unwrap(), duration, |_| !self.stopped()
+        ).unwrap();
+        !self.stopped()
+    }
+
+    fn run_with_stop_source(&self, run: impl FnOnce()) {
+        unsafe extern "C" fn interrupt(_: *mut c_void) {
+            unsafe { ffi::CFRunLoopStop(CFRunLoopGetCurrent()); }
+        }
+
+        unsafe {
+            let runloop = CFRunLoopGetCurrent();
+            let mut ctx = ffi::CFRunLoopSourceContext {
+                version: 0, info: std::ptr::null_mut(), retain: None, release: None,
+                copy_description: None, equal: None, hash: None, schedule: None,
+                cancel: None, perform: Some(interrupt),
+            };
+            let source = ffi::CFRunLoopSourceCreate(std::ptr::null_mut(), -1, &mut ctx);
+            if source.is_null() {
+                log_info!("[mouse] failed to create stop source");
+                return;
+            }
+            ffi::CFRunLoopAddSource(runloop, source, ffi::kCFRunLoopDefaultMode);
+            *self.wake.lock().unwrap() = Some(Wake { runloop, source });
+            if !self.stopped() { run(); }
+            self.wake.lock().unwrap().take();
+            ffi::CFRunLoopRemoveSource(runloop, source, ffi::kCFRunLoopDefaultMode);
+            CFRelease(source);
+        }
+    }
+}
+
+static CONTROLLER: Controller = Controller::new();
 
 pub(crate) fn stop() {
     buttons::stop_accepting();
+    CONTROLLER.stop();
+}
 
-    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-    let rl = runloop_static().lock().unwrap().take();
-    if let Some(rl) = rl {
-        unsafe {
-            ffi::CFRunLoopStop(rl);
-            CFRelease(rl as *const c_void);
+unsafe fn run_tap(tap: ffi::CFMachPortRef) {
+    unsafe {
+        let rl = CFRunLoopGetCurrent();
+        let source = ffi::CFMachPortCreateRunLoopSource(std::ptr::null_mut(), tap, 0);
+        if source.is_null() {
+            log_info!("[mouse] failed to create tap source");
+            return;
         }
+        ffi::CFRunLoopAddSource(rl, source, ffi::kCFRunLoopDefaultMode);
+        CONTROLLER.run_with_stop_source(|| {
+            CURRENT_TAP.with(|c| c.set(tap));
+            TAP_TIMEOUT_GUARD.with(|c| c.set(TapTimeoutGuard::new()));
+            PENDING_REENABLE_AT_NS.with(|c| c.set(0));
+            ffi::CGEventTapEnable(tap, true);
+            log_info!("Mouse event tap started.");
+            while !CONTROLLER.stopped() {
+                ffi::CFRunLoopRun();
+                let reenable_at = PENDING_REENABLE_AT_NS.with(|c| c.replace(0));
+                if CONTROLLER.stopped() || reenable_at == 0 {
+                    // Unexpected return (including no active sources) must
+                    // pass through teardown and a cancellable backoff.
+                    break;
+                }
+                let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                let remaining = Duration::from_nanos(reenable_at.saturating_sub(now));
+                if !CONTROLLER.wait_to_retry(remaining) { break; }
+                ffi::CGEventTapEnable(tap, true);
+                log_info!("[mouse] event tap re-enabled after cooldown.");
+            }
+            CURRENT_TAP.with(|c| c.set(std::ptr::null_mut()));
+            ffi::CGEventTapEnable(tap, false);
+        });
+        ffi::CFRunLoopRemoveSource(rl, source, ffi::kCFRunLoopDefaultMode);
+        CFRelease(source);
     }
 }
 
@@ -558,87 +654,40 @@ pub(crate) fn start() -> thread::JoinHandle<()> {
         | (1u64 << K_CG_EVENT_SCROLL_WHEEL);
 
     buttons::start();
-    STOP_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
-
+    CONTROLLER.stopped.store(false, Ordering::Release);
     thread::Builder::new()
         .name("mouse-tap".into())
         .spawn(move || unsafe {
             let _ = ffi::pthread_set_qos_class_self_np(ffi::QOS_CLASS_USER_INTERACTIVE, 0);
-            let rl = CFRunLoopGetCurrent();
             device::start_plug_monitor();
-            device::ensure_enumerated();
-
-            let tap = ffi::create_tap_with_retry(
-                tap_location::SESSION_EVENT_TAP,
-                tap_placement::HEAD_INSERT,
-                tap_options::DEFAULT_TAP,
-                mask,
-                Some(mouse_event_tap_callback),
-                std::ptr::null_mut(),
-                "mouse",
-                Some(&STOP_REQUESTED),
-            );
-
-            let tap = match tap {
-                Some(t) => t,
-                None => {
-                    device::detach_plug_monitor();
-                    return;
-                }
-            };
-
-            let source = ffi::CFMachPortCreateRunLoopSource(std::ptr::null_mut(), tap, 0);
-            if !source.is_null() {
-                ffi::CFRunLoopAddSource(rl, source, ffi::kCFRunLoopDefaultMode);
+            if resolve::has_per_device_profiles() || crate::logger::enabled(crate::logger::LogLevel::Debug) {
+                device::ensure_enumerated();
             }
-            CURRENT_TAP.with(|c| c.set(tap));
-            SCROLL_GATE.with(|c| c.set(ScrollDropGate::new()));
-            TAP_TIMEOUT_GUARD.with(|c| c.set(TapTimeoutGuard::new()));
-            PENDING_REENABLE_AT_NS.with(|c| c.set(0));
-            ffi::CGEventTapEnable(tap, true);
-
-            crate::ffi::CFRetain(rl as *const c_void);
-            *runloop_static().lock().unwrap() = Some(rl);
-            if !STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
-                log_info!("Mouse event tap started.");
-
-                while !STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
-                    let reenable_at = PENDING_REENABLE_AT_NS.with(|c| c.get());
-                    if reenable_at == 0 {
-                        ffi::CFRunLoopRun();
-                    } else {
-                        let now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                        if now_ns < reenable_at {
-                            let wait_secs = (reenable_at - now_ns) as f64 / 1_000_000_000.0;
-                            crate::ffi::CFRunLoopRunInMode(
-                                crate::ffi::kCFRunLoopDefaultMode,
-                                wait_secs,
-                                0u8,
-                            );
-                        }
-                        if STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
-                            break;
-                        }
-                        if clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= reenable_at {
-                            PENDING_REENABLE_AT_NS.with(|c| c.set(0));
-                            ffi::CGEventTapEnable(tap, true);
-                            log_info!("[mouse] event tap re-enabled after cooldown.");
-                        }
-                    }
+            let mut waiting_for_permission = false;
+            for attempt in 0..=RETRY_MAX {
+                if CONTROLLER.stopped() { break; }
+                if attempt > 0 && !CONTROLLER.wait_to_retry(RETRY_INTERVAL) { break; }
+                if waiting_for_permission && !crate::ffi::has_accessibility_permission() {
+                    continue;
                 }
+                let tap = ffi::CGEventTapCreate(
+                    tap_location::SESSION_EVENT_TAP, tap_placement::HEAD_INSERT, tap_options::DEFAULT_TAP,
+                    mask, Some(mouse_event_tap_callback), std::ptr::null_mut(),
+                );
+                waiting_for_permission = tap.is_null();
+                if waiting_for_permission {
+                    log_info!("[mouse] cannot create event tap. Check Accessibility permission. Retrying in {RETRY_INTERVAL:?}.");
+                    continue;
+                }
+                run_tap(tap);
+                ffi::CFMachPortInvalidate(tap);
+                CFRelease(tap);
+                buttons::release_all();
             }
-            if let Some(r) = runloop_static().lock().unwrap().take() {
-                CFRelease(r as *const c_void);
+            if !CONTROLLER.stopped() {
+                log_info!("[mouse] retry limit reached. Check Accessibility permission and re-enable mouse control.");
             }
             device::detach_plug_monitor();
-            CURRENT_TAP.with(|c| c.set(std::ptr::null_mut()));
-            ffi::CGEventTapEnable(tap, false);
-            if !source.is_null() {
-                ffi::CFRunLoopRemoveSource(rl, source, ffi::kCFRunLoopDefaultMode);
-                CFRelease(source as *const c_void);
-            }
-            ffi::CFMachPortInvalidate(tap);
-            CFRelease(tap as *const c_void);
         })
         .expect("failed to spawn mouse-tap thread")
 }
@@ -726,6 +775,47 @@ mod tests {
             gate.evaluate(106 * MS, 98 * MS),
             ScrollDropDecision::DropRateLimit(MS)
         );
+    }
+
+    #[test]
+    fn stop_before_run_loop_entry_is_not_lost() {
+        let controller = Controller::new();
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                controller.run_with_stop_source(|| {
+                    ready.wait();
+                    ready.wait();
+                    // Use a private source and a finite timeout so even a
+                    // regression cannot leave this test permanently blocked.
+                    let status = unsafe {
+                        crate::ffi::CFRunLoopRunInMode(ffi::kCFRunLoopDefaultMode, 1.0, 0)
+                    };
+                    assert_eq!(status, 2, "expected kCFRunLoopRunStopped");
+                });
+            });
+            ready.wait();
+            controller.stop();
+            ready.wait();
+            worker.join().unwrap();
+        });
+        assert!(controller.wake.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn retry_delay_is_cancellable_before_and_during_wait() {
+        let controller = Controller::new();
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                ready.wait();
+                controller.wait_to_retry(RETRY_INTERVAL)
+            });
+            ready.wait();
+            controller.stop();
+            assert!(!worker.join().unwrap());
+        });
+        assert!(!controller.wait_to_retry(RETRY_INTERVAL));
     }
 
     #[test]
