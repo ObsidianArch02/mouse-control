@@ -108,8 +108,10 @@ pub(super) enum Job {
 #[derive(Default)]
 struct State {
     held: Vec<(ButtonId, PressedKey)>,
-    // An already synthesized release still owns the corresponding physical up.
-    released: Vec<ButtonId>,
+    // Remember whether to consume a future physical up after a synthesized
+    // release, or to forward it after a native click. Exact matches take
+    // priority over the fallback for a missing sender.
+    pending_up: Vec<(ButtonId, bool)>,
     stopped: bool,
 }
 
@@ -117,8 +119,15 @@ impl State {
     fn begin_press(&mut self, id: ButtonId) -> bool {
         // If a timeout hid the original physical up, a new down supersedes
         // that release even when the new profile leaves the button unmapped.
-        self.released.retain(|&released| released != id);
+        self.pending_up.retain(|&(pending, _)| pending != id);
         self.held.iter().any(|(held, _)| *held == id)
+    }
+
+    fn expect_up(&mut self, id: ButtonId, consume: bool) {
+        if self.pending_up.len() == MAX_PENDING {
+            self.pending_up.remove(0);
+        }
+        self.pending_up.push((id, consume));
     }
 
     fn flags(&self) -> CGEventFlags {
@@ -164,10 +173,12 @@ impl Queue {
             return true;
         }
         if state.stopped || epoch != self.epoch() {
+            state.expect_up(id, false);
             return false;
         }
         if self.tx.len() + state.held.len() + 2 > MAX_PENDING {
             log_debug!("[buttons] queue full, passing through {id:?}");
+            state.expect_up(id, false);
             return false;
         }
         let before = state.flags();
@@ -180,6 +191,7 @@ impl Queue {
             epoch,
         };
         if self.tx.try_send(Job::Step(job)).is_err() {
+            state.expect_up(id, false);
             return false;
         }
         state.held.push((id, key));
@@ -187,7 +199,12 @@ impl Queue {
     }
 
     pub(super) fn unmapped_down(&self, id: ButtonId) -> bool {
-        self.state.lock().unwrap().begin_press(id)
+        let mut state = self.state.lock().unwrap();
+        if state.begin_press(id) {
+            return true;
+        }
+        state.expect_up(id, false);
+        false
     }
 
     fn release(&self, state: &mut State, index: usize) {
@@ -212,9 +229,12 @@ impl Queue {
             self.release(&mut state, i);
             return true;
         }
-        if let Some(i) = state.released.iter().position(|released| *released == id) {
-            state.released.swap_remove(i);
-            return true;
+        if let Some(i) = state
+            .pending_up
+            .iter()
+            .position(|(pending, _)| *pending == id)
+        {
+            return state.pending_up.remove(i).1;
         }
         // Sender information may disappear on the up event. Never use the
         // previous mouse's VID/PID as a substitute for a known sender ID.
@@ -235,17 +255,14 @@ impl Queue {
         while let Some(&(id, _)) = state.held.last() {
             let i = state.held.len() - 1;
             self.release(&mut state, i);
-            if state.released.len() == MAX_PENDING {
-                state.released.remove(0);
-            }
-            state.released.push(id);
+            state.expect_up(id, true);
         }
     }
 
     pub(super) fn set_stopped(&self, stopped: bool) {
         let mut state = self.state.lock().unwrap();
         state.stopped = stopped;
-        state.released.clear();
+        state.pending_up.clear();
         if stopped {
             self.delay.cancel();
         }
@@ -337,6 +354,20 @@ mod tests {
         assert!(q.up(ButtonId { sender: 0, ..B }));
         assert!(!q.up(B));
         assert_eq!(drain(&q, &rx).len(), 2);
+    }
+
+    #[test]
+    fn native_click_with_missing_sender_never_releases_a_different_mouse() {
+        let unknown = ButtonId { sender: 0, ..A };
+        for (mapped, native) in [(A, unknown), (unknown, A)] {
+            let (q, rx) = Queue::new();
+            assert!(press(&q, mapped, "right"));
+            assert!(!q.unmapped_down(native));
+            assert!(!q.up(native));
+            assert_eq!(drain(&q, &rx), [key(K_VK_RIGHT_ARROW, true, 0)]);
+            assert!(q.up(mapped));
+            assert_eq!(drain(&q, &rx), [key(K_VK_RIGHT_ARROW, false, 0)]);
+        }
     }
 
     #[test]
