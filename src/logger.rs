@@ -99,7 +99,9 @@ impl Logger {
     fn switch(&self, file_path: &str) -> Result<(), String> {
         let next = classify_sink(file_path, self.log_stdout);
         let mut current = self.target.lock().unwrap();
-        if current.as_ref() != Some(&next) {
+        // An external rotation can replace or remove the file without
+        // changing the configured path. Reopen it on each explicit reload.
+        if current.as_ref() != Some(&next) || matches!(next, SinkTarget::ExplicitFile(_)) {
             // Open before committing the reload. The channel orders the change
             // with pending log entries, including an unflushed debug batch.
             let outputs = Outputs::open(&next, self.is_dev)?;
@@ -282,10 +284,22 @@ fn cleanup_old_logs(dir: &str) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
 
-        if !name.starts_with("mouse-control-") || !name.ends_with(".log") {
+        // A custom log in this directory does not belong to our retention
+        // policy. Only match the date and time format used by file_timestamp.
+        const PATTERN: &[u8] = b"mouse-control-0000-00-00_00-00-00.log";
+        if name.len() != PATTERN.len()
+            || !name.bytes().zip(PATTERN).all(|(actual, &expected)| {
+                if expected == b'0' {
+                    actual.is_ascii_digit()
+                } else {
+                    actual == expected
+                }
+            })
+        {
             continue;
         }
         if let Ok(meta) = entry.metadata()
+            && meta.is_file()
             && let Ok(mtime) = meta.modified()
             && mtime < cutoff
         {
@@ -374,6 +388,62 @@ mod tests {
         assert_eq!(classify_sink("", true), SinkTarget::StdoutOnly);
         assert_eq!(classify_sink("", false), SinkTarget::DefaultFile);
     }
+    #[test]
+    fn cleanup_keeps_custom_logs_and_symlinks() {
+        use std::fs::{File, FileTimes};
+        let dir = crate::test_support::TestDir::new();
+        let old = dir.0.join("mouse-control-2024-09-10_01-03-05.log");
+        let current = dir.0.join("mouse-control-2024-09-10_01-03-06.log");
+        let link = dir.0.join("mouse-control-2024-09-10_01-03-07.log");
+        let custom = dir.0.join("mouse-control-custom.log");
+        let expired = FileTimes::new().set_modified(SystemTime::UNIX_EPOCH);
+        for path in [&old, &custom] {
+            File::create(path).unwrap().set_times(expired).unwrap();
+        }
+        File::create(&current).unwrap();
+        std::os::unix::fs::symlink(&custom, &link).unwrap();
+        cleanup_old_logs(dir.0.to_str().unwrap());
+        assert!(!old.exists());
+        assert!(current.exists() && custom.exists() && link.is_symlink());
+    }
+
+    #[test]
+    fn reload_reopens_rotated_files_and_rejects_broken_unchanged_paths() {
+        let dir = crate::test_support::TestDir::new();
+        let path = dir.0.join("active.log");
+        let rotated = dir.0.join("previous.log");
+        let config = LogConfig {
+            level: LogLevel::Info,
+            file_path: path.display().to_string(),
+            log_stdout: false,
+        };
+        let logger = Logger::start(&config, false);
+        let send = |text: &str| {
+            logger
+                .tx
+                .send(Message::Entry((
+                    SystemTime::now(),
+                    LogLevel::Info,
+                    text.into(),
+                )))
+                .unwrap();
+            assert!(logger.flush());
+        };
+        send("before-rotation");
+        std::fs::rename(&path, &rotated).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(logger.switch(&config.file_path).is_err());
+        send("still-active");
+        std::fs::remove_dir(&path).unwrap();
+        logger.switch(&config.file_path).unwrap();
+        send("after-rotation");
+        let previous = std::fs::read_to_string(rotated).unwrap();
+        let current = std::fs::read_to_string(path).unwrap();
+        assert!(previous.contains("before-rotation") && previous.contains("still-active"));
+        assert!(!previous.contains("after-rotation"));
+        assert!(current.contains("after-rotation") && !current.contains("still-active"));
+    }
+
     #[test]
     fn switching_outputs_drains_old_batch_and_failed_switch_keeps_working_file() {
         let dir = crate::test_support::TestDir::new();
