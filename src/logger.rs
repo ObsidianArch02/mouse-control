@@ -2,8 +2,8 @@ use flume::{Receiver, Sender};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,7 +30,7 @@ pub struct LogConfig {
 
 type LogEntry = (SystemTime, LogLevel, String);
 
-static LOG_TX: OnceLock<Sender<LogEntry>> = OnceLock::new();
+static LOGGER: OnceLock<Logger> = OnceLock::new();
 static LOG_LEVEL: AtomicUsize = AtomicUsize::new(LogLevel::Info as usize);
 
 const LOG_CHANNEL_CAPACITY: usize = 512;
@@ -57,113 +57,179 @@ macro_rules! log_info {
 
 #[inline]
 pub fn enabled(level: LogLevel) -> bool {
-    let threshold =
-        unsafe { std::mem::transmute::<usize, LogLevel>(LOG_LEVEL.load(Ordering::Relaxed)) };
-    level >= threshold
+    level as usize >= LOG_LEVEL.load(Ordering::Relaxed)
+}
+
+enum Message {
+    Entry(LogEntry),
+    Switch(Outputs),
+    Flush(Sender<()>),
+}
+
+struct Logger {
+    tx: Sender<Message>,
+    log_stdout: bool,
+    is_dev: bool,
+    target: std::sync::Mutex<Option<SinkTarget>>,
+}
+
+impl Logger {
+    fn start(config: &LogConfig, is_dev: bool) -> Self {
+        let (tx, rx) = flume::bounded(LOG_CHANNEL_CAPACITY);
+        let target = classify_sink(&config.file_path, config.log_stdout);
+        let (outputs, target) = match Outputs::open(&target, is_dev) {
+            Ok(out) => (out, Some(target)),
+            Err(e) => {
+                eprintln!("[logger] {e}");
+                (Outputs::stdout_only(), None)
+            }
+        };
+        std::thread::Builder::new()
+            .name("log-writer".into())
+            .spawn(move || writer_loop(rx, outputs))
+            .expect("failed to start log writer");
+        Self {
+            tx,
+            log_stdout: config.log_stdout,
+            is_dev,
+            target: std::sync::Mutex::new(target),
+        }
+    }
+
+    fn switch(&self, file_path: &str) -> Result<(), String> {
+        let next = classify_sink(file_path, self.log_stdout);
+        let mut current = self.target.lock().unwrap();
+        if current.as_ref() != Some(&next) {
+            // Open before committing the reload. The channel orders the change
+            // with pending log entries, including an unflushed debug batch.
+            let outputs = Outputs::open(&next, self.is_dev)?;
+            self.tx
+                .send_timeout(Message::Switch(outputs), Duration::from_millis(500))
+                .map_err(|e| format!("log writer unavailable: {e}"))?;
+            *current = Some(next);
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> bool {
+        let (done, ack) = flume::bounded(1);
+        let timeout = Duration::from_millis(500);
+        self.tx.send_timeout(Message::Flush(done), timeout).is_ok()
+            && ack.recv_timeout(timeout).is_ok()
+    }
 }
 
 pub fn _log(level: LogLevel, args: fmt::Arguments<'_>) {
-    if !enabled(level) {
-        return;
-    }
-    if let Some(tx) = LOG_TX.get() {
-        let _ = tx.try_send((SystemTime::now(), level, args.to_string()));
+    if enabled(level)
+        && let Some(logger) = LOGGER.get()
+    {
+        let _ = logger
+            .tx
+            .try_send(Message::Entry((SystemTime::now(), level, args.to_string())));
     }
 }
 
 pub fn init(config: &LogConfig, is_dev: bool) {
-    let (tx, rx) = flume::bounded::<LogEntry>(LOG_CHANNEL_CAPACITY);
-    LOG_TX.set(tx).ok();
+    LOGGER.get_or_init(|| Logger::start(config, is_dev));
     LOG_LEVEL.store(config.level as usize, Ordering::Relaxed);
-
-    let (write_stdout, file_path) = resolve_sink(config, is_dev);
-    std::thread::spawn(move || writer_loop(rx, write_stdout, file_path));
 }
 
-pub fn reconfigure(level: LogLevel) {
+pub fn reconfigure(level: LogLevel, path: &str) -> Result<(), String> {
+    if let Some(logger) = LOGGER.get() {
+        logger.switch(path)?;
+    }
     LOG_LEVEL.store(level as usize, Ordering::Relaxed);
+    Ok(())
 }
 
-fn write_log_entry(
-    stdout: &mut Option<BufWriter<std::io::Stdout>>,
-    file: &mut Option<BufWriter<std::fs::File>>,
-    entry: LogEntry,
-    flush_now: &mut bool,
-    count: &mut usize,
-) {
-    let (time, level, message) = entry;
-    let msg = format!("{} {} {}\n", timestamp(time), level.as_str(), message);
-    if let Some(out) = stdout {
-        let _ = out.write_all(msg.as_bytes());
-    }
-    if let Some(f) = file {
-        let _ = f.write_all(msg.as_bytes());
-    }
-    *count += 1;
-    if level >= LogLevel::Info {
-        *flush_now = true;
+pub(crate) fn flush() {
+    if let Some(logger) = LOGGER.get()
+        && !logger.flush()
+    {
+        eprintln!("[logger] writer did not acknowledge shutdown");
     }
 }
 
-fn writer_loop(rx: Receiver<LogEntry>, write_stdout: bool, file_path: Option<String>) {
-    let mut stdout: Option<BufWriter<std::io::Stdout>> =
-        write_stdout.then(|| BufWriter::new(std::io::stdout()));
-    let mut file: Option<BufWriter<std::fs::File>> = file_path
-        .and_then(|path| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|e| {
-                    eprintln!("[logger] cannot open log file {}: {}", path, e);
-                })
-                .ok()
+struct Outputs {
+    stdout: Option<BufWriter<std::io::Stdout>>,
+    file: Option<BufWriter<std::fs::File>>,
+}
+
+impl Outputs {
+    fn stdout_only() -> Self {
+        Self {
+            stdout: Some(BufWriter::new(std::io::stdout())),
+            file: None,
+        }
+    }
+
+    fn open(target: &SinkTarget, is_dev: bool) -> Result<Self, String> {
+        let path = match target {
+            SinkTarget::StdoutOnly => return Ok(Self::stdout_only()),
+            SinkTarget::ExplicitFile(path) => path.clone(),
+            SinkTarget::DefaultFile => default_log_file_path(),
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("cannot open log file {path}: {e}"))?;
+        Ok(Self {
+            stdout: is_dev.then(|| BufWriter::new(std::io::stdout())),
+            file: Some(BufWriter::new(file)),
         })
-        .map(BufWriter::new);
+    }
 
-    while let Ok(first) = rx.recv() {
-        let mut flush_now = false;
-        let mut count = 0usize;
-        write_log_entry(
-            &mut stdout,
-            &mut file,
-            first,
-            &mut flush_now,
-            &mut count,
-        );
-
-        while count < DEBUG_BATCH_MAX {
-            match rx.try_recv() {
-                Ok(entry) => write_log_entry(
-                    &mut stdout,
-                    &mut file,
-                    entry,
-                    &mut flush_now,
-                    &mut count,
-                ),
-                Err(_) => break,
-            }
+    fn write(&mut self, (time, level, message): LogEntry) {
+        let msg = format!("{} {} {}\n", timestamp(time), level.as_str(), message);
+        if let Some(out) = &mut self.stdout {
+            let _ = out.write_all(msg.as_bytes());
         }
-
-        while !flush_now && count < DEBUG_BATCH_MAX {
-            match rx.recv_timeout(DEBUG_FLUSH_DELAY) {
-                Ok(entry) => write_log_entry(
-                    &mut stdout,
-                    &mut file,
-                    entry,
-                    &mut flush_now,
-                    &mut count,
-                ),
-                Err(_) => break,
-            }
+        if let Some(file) = &mut self.file {
+            let _ = file.write_all(msg.as_bytes());
         }
+    }
 
-        if let Some(ref mut out) = stdout {
+    fn flush(&mut self) {
+        if let Some(out) = &mut self.stdout {
             let _ = out.flush();
         }
-        if let Some(ref mut f) = file {
-            let _ = f.flush();
+        if let Some(file) = &mut self.file {
+            let _ = file.flush();
         }
+    }
+}
+
+fn writer_loop(rx: Receiver<Message>, mut outputs: Outputs) {
+    while let Ok(first) = rx.recv() {
+        let mut msg = first;
+        let deadline = std::time::Instant::now() + DEBUG_FLUSH_DELAY;
+        for i in 1..=DEBUG_BATCH_MAX {
+            match msg {
+                Message::Switch(next) => {
+                    outputs.flush();
+                    outputs = next;
+                    break;
+                }
+                Message::Flush(ack) => {
+                    outputs.flush();
+                    let _ = ack.send(());
+                    break;
+                }
+                Message::Entry(entry) => {
+                    let level = entry.1;
+                    outputs.write(entry);
+                    if level >= LogLevel::Info || i == DEBUG_BATCH_MAX {
+                        break;
+                    }
+                }
+            }
+            let Ok(next) = rx.recv_deadline(deadline) else {
+                break;
+            };
+            msg = next;
+        }
+        outputs.flush();
     }
 }
 
@@ -187,22 +253,14 @@ fn classify_sink(file_path: &str, log_stdout: bool) -> SinkTarget {
     SinkTarget::DefaultFile
 }
 
-fn resolve_sink(config: &LogConfig, is_dev: bool) -> (bool, Option<String>) {
-    match classify_sink(&config.file_path, config.log_stdout) {
-        SinkTarget::StdoutOnly => (true, None),
-        SinkTarget::ExplicitFile(path) => (is_dev, Some(path)),
-        SinkTarget::DefaultFile => (is_dev, default_log_file_path()),
-    }
-}
-
-fn default_log_file_path() -> Option<String> {
+fn default_log_file_path() -> String {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     let dir = format!("{}/Library/Logs/mouse-control", home);
     let _ = std::fs::create_dir_all(&dir);
 
     cleanup_old_logs(&dir);
     let stamp = file_timestamp();
-    Some(format!("{}/mouse-control-{}.log", dir, stamp))
+    format!("{}/mouse-control-{}.log", dir, stamp)
 }
 
 fn cleanup_old_logs(dir: &str) {
@@ -309,5 +367,41 @@ mod tests {
         );
         assert_eq!(classify_sink("", true), SinkTarget::StdoutOnly);
         assert_eq!(classify_sink("", false), SinkTarget::DefaultFile);
+    }
+    #[test]
+    fn switching_outputs_drains_old_batch_and_failed_switch_keeps_working_file() {
+        let dir = crate::test_support::TestDir::new();
+        let a = dir.0.join("first");
+        let b = dir.0.join("second");
+        let config = LogConfig {
+            level: LogLevel::Debug,
+            file_path: a.display().to_string(),
+            log_stdout: false,
+        };
+        let logger = Logger::start(&config, false);
+        let send = |text: &str| {
+            logger
+                .tx
+                .send(Message::Entry((
+                    SystemTime::now(),
+                    LogLevel::Debug,
+                    text.into(),
+                )))
+                .unwrap()
+        };
+        send("first-entry");
+        logger.switch(b.to_str().unwrap()).unwrap();
+        send("second-entry");
+        assert!(logger.switch(dir.0.to_str().unwrap()).is_err());
+        send("third-entry");
+        assert!(logger.flush());
+        let first = std::fs::read_to_string(a).unwrap();
+        let second = std::fs::read_to_string(b).unwrap();
+        assert!(first.contains("first-entry") && !first.contains("second-entry"));
+        assert!(
+            !second.contains("first-entry")
+                && second.contains("second-entry")
+                && second.contains("third-entry")
+        );
     }
 }

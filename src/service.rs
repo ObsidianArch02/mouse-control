@@ -415,10 +415,16 @@ fn cmd_status() -> i32 {
 
     let cfg_path = config::resolved_config_path();
     let cfg_disp = display(&cfg_path);
-    let cfg_state = if cfg_path.exists() {
-        t("service.state_present")
+    let errors = if matches!(cfg_path.symlink_metadata(),Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        None
     } else {
-        t("service.state_missing")
+        Some(config::read_config(&cfg_path).err().unwrap_or_default())
+    };
+    let invalid = errors.as_ref().is_some_and(|errs| !errs.is_empty());
+    let cfg_state = match &errors {
+        None => t("service.state_missing"),
+        Some(_) if invalid => t("service.state_invalid"),
+        Some(_) => t("service.state_present"),
     };
     println!(
         "{}",
@@ -427,6 +433,10 @@ fn cmd_status() -> i32 {
             &[("path", &cfg_disp), ("state", &cfg_state)]
         )
     );
+
+    for error in errors.into_iter().flatten() {
+        eprintln!("{error}");
+    }
 
     match probe_instance_lock() {
         LockState::Running(Some(pid)) => {
@@ -511,7 +521,7 @@ fn cmd_status() -> i32 {
         };
         println!("{}", t(mode_key));
     }
-    0
+    i32::from(invalid)
 }
 
 fn run_launchctl(args: &[&str]) -> Result<String, String> {

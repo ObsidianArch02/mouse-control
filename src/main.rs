@@ -6,6 +6,8 @@ mod logger;
 mod menu;
 mod mouse;
 mod service;
+#[cfg(test)]
+mod test_support;
 
 use config::CONFIG;
 use ffi::*;
@@ -203,8 +205,6 @@ fn main() {
         );
     }
 
-    drop(CONFIG.read().unwrap());
-
     setup_status_bar();
     service::install_signal_handlers();
 
@@ -212,21 +212,9 @@ fn main() {
 
     refresh_menu_titles();
 
-    {
-        let cfg = CONFIG.read().unwrap();
-        let errs = cfg.validate();
-        if !errs.is_empty() {
-            let cfg_path = config::resolved_config_path();
-            log_info!(
-                "Config errors in {} ({} issue(s)):",
-                cfg_path.display(),
-                errs.len()
-            );
-            for e in &errs {
-                log_info!("  • {}", e);
-            }
-            log_info!("Using defaults for invalid fields.");
-        }
+    for error in config::startup_errors() {
+        log_info!("{}: {error}. Mouse control disabled until a valid reload.",
+            config::resolved_config_path().display());
     }
 
     let mouse_enabled = CONFIG.read().map(|c| c.mouse.enabled).unwrap_or(false);

@@ -157,6 +157,7 @@ dependencies = [
  "objc2-foundation",
  "serde",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]

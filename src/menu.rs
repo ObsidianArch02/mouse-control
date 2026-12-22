@@ -57,11 +57,13 @@ pub(crate) extern "C" fn handle_mouse_enable_toggle(
     _sender: *mut c_void,
 ) {
     let enable = !CONFIG.read().map(|c| c.mouse.enabled).unwrap_or(false);
-    let errs = set_enabled_and_persist(enable);
-    if !errs.is_empty() {
+    if let Err(errs) = set_enabled_and_persist(enable) {
         log_info!("Config sync during toggle: {} error(s):", errs.len());
         for e in &errs {
             log_info!("  • {}", e);
+        }
+        if enable {
+            return;
         }
     }
     resolve::invalidate_cache();
@@ -86,15 +88,13 @@ pub(crate) extern "C" fn handle_mouse_enable_toggle(
 }
 
 pub(crate) fn perform_reload_config() {
-    let errs = reload_config();
-    if errs.is_empty() {
-        log_info!("Config reloaded successfully.");
-    } else {
-        log_info!("Config reload: {} error(s):", errs.len());
-        for e in &errs {
-            log_info!("  • {}", e);
+    if let Err(errs) = reload_config() {
+        for e in errs {
+            log_info!("Config reload rejected, keeping current settings: {e}");
         }
+        return;
     }
+    log_info!("Config reloaded successfully.");
 
     buttons::release_all();
     resolve::invalidate_cache();
@@ -113,6 +113,7 @@ pub(crate) fn perform_graceful_shutdown(reason: &str) {
     buttons::release_all();
     buttons::flush();
     mouse::stop();
+    crate::logger::flush();
     unsafe {
         let nsapp: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let _: () = msg_send![nsapp, terminate: std::ptr::null::<AnyObject>()];

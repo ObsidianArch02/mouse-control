@@ -1,14 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
+use std::{fs, io};
 
 use crate::i18n::{self, tf};
 
 static CONFIG_PATH_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub logging: LoggingSection,
     pub i18n: I18nSection,
@@ -20,9 +21,8 @@ pub(crate) const MAX_LINE_COUNT: u32 = 20;
 pub(crate) const MAX_LINE_HEIGHT: u32 = 100;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LoggingSection {
-
     pub level: String,
 
     pub file_path: String,
@@ -38,9 +38,8 @@ impl Default for LoggingSection {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct I18nSection {
-
     pub locale: String,
 }
 
@@ -53,9 +52,8 @@ impl Default for I18nSection {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DeviceMatcher {
-
     #[serde(rename = "device_vendor_id", skip_serializing_if = "Option::is_none")]
     pub vendor_id: Option<u32>,
     #[serde(rename = "device_product_id", skip_serializing_if = "Option::is_none")]
@@ -63,13 +61,13 @@ pub struct DeviceMatcher {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PartialPointerSection {
     pub disable_acceleration: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MouseProfile {
     #[serde(flatten)]
     pub device: DeviceMatcher,
@@ -96,7 +94,6 @@ pub struct MouseProfile {
 }
 
 impl MouseProfile {
-
     fn default_profile() -> Self {
         Self {
             reverse_scroll: Some(true),
@@ -115,10 +112,11 @@ impl MouseProfile {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MouseSection {
-
     pub enabled: bool,
+    /// Optional compatibility wait for applications that require a modifier lead-in.
+    pub modifier_delay_ms: u32,
 
     pub profiles: Vec<MouseProfile>,
 }
@@ -127,13 +125,13 @@ impl Default for MouseSection {
     fn default() -> Self {
         Self {
             enabled: true,
+            modifier_delay_ms: 0,
             profiles: vec![MouseProfile::default_profile()],
         }
     }
 }
 
 impl Config {
-
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
 
@@ -149,6 +147,10 @@ impl Config {
                 "errors.logging_level_invalid",
                 &[("value", &self.logging.level)],
             ));
+        }
+
+        if self.mouse.modifier_delay_ms > 100 {
+            errs.push("mouse.modifier_delay_ms must be in 0..=100".into());
         }
 
         for (i, p) in self.mouse.profiles.iter().enumerate() {
@@ -184,6 +186,9 @@ impl Config {
             if let Some(ref map) = p.button_map {
                 for (btn, action) in map {
                     if btn != "3" && btn != "4" {
+                        errs.push(format!(
+                            "{prefix}.button_map.{btn}: only buttons 3 and 4 are supported"
+                        ));
                         continue;
                     }
                     if crate::mouse::buttons::parse_action(action).is_none() {
@@ -196,55 +201,6 @@ impl Config {
 
         errs
     }
-
-    pub fn merge_valid(&mut self, other: Config, errs: &[String]) {
-        let has_error = |prefix: &str| errs.iter().any(|e| e.starts_with(prefix));
-
-        if !has_error("logging.level") {
-            self.logging.level = other.logging.level;
-        }
-        self.logging.file_path = other.logging.file_path;
-
-        if !has_error("i18n.locale") {
-            self.i18n.locale = other.i18n.locale;
-        }
-
-        self.mouse.enabled = other.mouse.enabled;
-        let mut profiles = Vec::new();
-        for (i, p) in other.mouse.profiles.iter().enumerate() {
-            let prefix = format!("mouse.profiles[{i}]");
-
-            let button_map_prefix = format!("{prefix}.button_map");
-            let has_profile_error = errs
-                .iter()
-                .any(|e| e.starts_with(&prefix) && !e.starts_with(&button_map_prefix));
-            if has_profile_error {
-                continue;
-            }
-            profiles.push(sanitize_button_map(p));
-        }
-        if profiles.is_empty() {
-            profiles.push(MouseProfile::default_profile());
-        }
-        self.mouse.profiles = profiles;
-    }
-}
-
-fn sanitize_button_map(p: &MouseProfile) -> MouseProfile {
-    let mut p = p.clone();
-    let Some(ref map) = p.button_map else {
-        return p;
-    };
-    let mut clean = BTreeMap::new();
-    for (btn, action) in map {
-        let valid =
-            (btn == "3" || btn == "4") && crate::mouse::buttons::parse_action(action).is_some();
-        if valid {
-            clean.insert(btn.clone(), action.clone());
-        }
-    }
-    p.button_map = if clean.is_empty() { None } else { Some(clean) };
-    p
 }
 
 pub fn set_config_path_override(path: PathBuf) {
@@ -274,145 +230,205 @@ pub fn resolved_config_path() -> PathBuf {
     resolve_config_path_from(CONFIG_PATH_OVERRIDE.get(), xdg.as_deref(), &home)
 }
 
-fn config_path() -> PathBuf {
-    let path = resolved_config_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// Parse and validate without repairing the input or touching global state.
+fn parse_config(content: &str) -> Result<Config, Vec<String>> {
+    if !content
+        .lines()
+        .map(str::trim)
+        .any(|s| !s.is_empty() && !s.starts_with('#'))
+    {
+        return Err(vec!["empty configuration".to_owned()]);
     }
-    path
-}
-
-fn parse_and_sanitize_toml(content: &str) -> Result<(Config, Vec<String>, bool), String> {
-    let loaded: Config = toml::from_str(content).map_err(|e| e.to_string())?;
-    let errs = loaded.validate();
-    if errs.is_empty() {
-        Ok((loaded, Vec::new(), false))
+    let config: Config = toml::from_str(content).map_err(|e| vec![e.to_string()])?;
+    let errors = config.validate();
+    if errors.is_empty() {
+        Ok(config)
     } else {
-        let mut merged = Config::default();
-        merged.merge_valid(loaded, &errs);
-        Ok((merged, errs, true))
+        Err(errors)
     }
 }
 
-fn apply_runtime_settings(cfg: &Config) {
+fn read_error(path: &Path, e: std::io::Error) -> Vec<String> {
+    vec![tf(
+        "errors.config_read_failed",
+        &[("error", &format!("{}: {e}", path.display()))],
+    )]
+}
 
-    i18n::apply_config_locale(&cfg.i18n.locale);
+fn read_text(path: &Path) -> io::Result<String> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a configuration file",
+        ));
+    }
+    fs::read_to_string(path)
+}
 
-    let lvl = match cfg.logging.level.as_str() {
-        "debug" => crate::logger::LogLevel::Debug,
-        _ => crate::logger::LogLevel::Info,
+pub(crate) fn read_config(path: &Path) -> Result<Config, Vec<String>> {
+    let text = read_text(path).map_err(|e| read_error(path, e))?;
+    parse_config(&text)
+}
+
+fn update_enabled(content: &str, enabled: bool) -> Result<String, Vec<String>> {
+    let _ = parse_config(content)?;
+    let doc = toml_edit::ImDocument::parse(content).map_err(|e| vec![e.to_string()])?;
+    if let Some(range) = doc
+        .as_table()
+        .get("mouse")
+        .and_then(|s| s.get("enabled"))
+        .and_then(toml_edit::Item::span)
+    {
+        let mut updated = content.to_owned();
+        updated.replace_range(range, if enabled { "true" } else { "false" });
+        return Ok(updated);
+    }
+    let mut doc = doc.into_mut();
+    if !doc.contains_key("mouse") {
+        doc["mouse"] = toml_edit::table();
+    }
+    doc["mouse"]["enabled"] = toml_edit::value(enabled);
+    Ok(doc.to_string())
+}
+
+/// Stage writes on the destination volume. On first launch a hard link
+/// publishes the completed file only if another writer has not created it.
+fn atomic_save(path: &Path, content: &str, original: Option<&str>) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let (tmp, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".mouse-control.{}.{id}.tmp", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     };
-    crate::logger::reconfigure(lvl);
-}
-
-impl Config {
-
-    pub fn save(&self) -> Result<(), String> {
-        let toml_str =
-            toml::to_string_pretty(self).map_err(|e| format!("serialize config: {}", e))?;
-        let path = config_path();
-        std::fs::write(&path, toml_str).map_err(|e| format!("write {}: {}", path.display(), e))?;
+    let result = (|| {
+        file.write_all(content.as_bytes())?;
+        if let Some(previous) = original {
+            let meta = fs::metadata(path)?;
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "configuration is not a writable file",
+                ));
+            }
+            file.set_permissions(meta.permissions())?;
+            file.sync_all()?;
+            // Avoid replacing a newer edit made while we were writing.
+            if read_text(path)? != previous {
+                return Err(io::Error::other("configuration changed during save"));
+            }
+            fs::rename(&tmp, path)?;
+        } else {
+            file.sync_all()?;
+            fs::hard_link(&tmp, path)?;
+        }
         Ok(())
+    })();
+    if result.is_err() || original.is_none() {
+        let _ = fs::remove_file(tmp);
     }
+    result
+}
 
-    pub fn load_or_default() -> (Self, Vec<String>) {
-        let path = config_path();
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match parse_and_sanitize_toml(&content) {
-                Ok((cfg, errs, needs_save)) => {
-                    if needs_save {
-                        let _ = cfg.save();
-                    }
-                    (cfg, errs)
-                }
-                Err(parse_err) => (Config::default(), vec![format!("parse config: {parse_err}")]),
-            },
-            Err(_) => {
-
-                let defaults = Config::default();
-                if let Ok(toml_str) = toml::to_string_pretty(&defaults) {
-                    let _ = std::fs::write(&path, toml_str);
-                }
-                (defaults, Vec::new())
+fn initialize(path: &Path) -> Result<Config, Vec<String>> {
+    match read_text(path) {
+        Ok(text) => parse_config(&text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let cfg = Config::default();
+            let text = toml::to_string_pretty(&cfg).map_err(|e| vec![e.to_string()])?;
+            match atomic_save(path, &text, None) {
+                Ok(()) => Ok(cfg),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_config(path),
+                Err(e) => Err(vec![format!("create {}: {e}", path.display())]),
             }
         }
-    }
-
-    pub fn reload() -> (Self, Vec<String>) {
-        let path = config_path();
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match parse_and_sanitize_toml(&content) {
-                Ok((cfg, errs, needs_save)) => {
-                    if needs_save {
-                        let _ = cfg.save();
-                    }
-                    (cfg, errs)
-                }
-                Err(parse_err) => (Config::default(), vec![format!("parse config: {parse_err}")]),
-            },
-            Err(e) => {
-                let defaults = Config::default();
-                (
-                    defaults,
-                    vec![tf(
-                        "errors.config_read_failed",
-                        &[("error", &e.to_string())],
-                    )],
-                )
-            }
-        }
+        Err(e) => Err(read_error(path, e)),
     }
 }
+
+fn persist_enabled(path: &Path, enabled: bool) -> Result<(), Vec<String>> {
+    // Preserve a symlink used by a dotfile manager. A broken or missing
+    // target is an error on a toggle, not a request for a new configuration.
+    let target = fs::canonicalize(path).map_err(|e| read_error(path, e))?;
+    let before = read_text(&target).map_err(|e| read_error(path, e))?;
+    let after = update_enabled(&before, enabled)?;
+    if after != before {
+        atomic_save(&target, &after, Some(&before))
+            .map_err(|e| vec![format!("write {}: {e}", path.display())])?;
+    }
+    Ok(())
+}
+
+static STARTUP_ERRORS: OnceLock<Vec<String>> = OnceLock::new();
 
 pub static CONFIG: std::sync::LazyLock<RwLock<Config>> = std::sync::LazyLock::new(|| {
-    let (cfg, _errs) = Config::load_or_default();
-
+    let cfg = initialize(&resolved_config_path()).unwrap_or_else(|errors| {
+        // On first launch there is no known-good configuration to keep.
+        let _ = STARTUP_ERRORS.set(errors);
+        let mut disabled = Config::default();
+        disabled.mouse.enabled = false;
+        disabled
+    });
     i18n::apply_config_locale(&cfg.i18n.locale);
     RwLock::new(cfg)
 });
 
-pub fn reload_config() -> Vec<String> {
-    let (new_cfg, errs) = Config::reload();
-    apply_runtime_settings(&new_cfg);
-    if let Ok(mut cfg) = CONFIG.write() {
-        *cfg = new_cfg;
-    }
-    errs
+pub(crate) fn startup_errors() -> &'static [String] {
+    STARTUP_ERRORS.get().map(Vec::as_slice).unwrap_or_default()
 }
 
-pub fn set_enabled_and_persist(enabled: bool) -> Vec<String> {
-    let path = config_path();
-    match std::fs::read_to_string(&path) {
-        Ok(content) => match parse_and_sanitize_toml(&content) {
-            Ok((mut new_cfg, errs, _)) => {
-                new_cfg.mouse.enabled = enabled;
-                apply_runtime_settings(&new_cfg);
-                if let Ok(mut cfg) = CONFIG.write() {
-                    *cfg = new_cfg.clone();
-                }
-                let _ = new_cfg.save();
-                errs
-            }
-            Err(parse_err) => {
-                if let Ok(mut cfg) = CONFIG.write() {
-                    cfg.mouse.enabled = enabled;
-                }
-                vec![format!("parse config: {parse_err}")]
-            }
-        },
-        Err(_) => {
-            let to_save = if let Ok(mut cfg) = CONFIG.write() {
-                cfg.mouse.enabled = enabled;
-                Some(cfg.clone())
-            } else {
-                None
-            };
-            if let Some(cfg) = to_save {
-                let _ = cfg.save();
-            }
-            Vec::new()
-        }
+fn reload_candidate(path: &Path, was_enabled: bool) -> Result<Config, Vec<String>> {
+    let text = read_text(path).map_err(|e| read_error(path, e))?;
+    let mut next = parse_config(&text)?;
+    if !was_enabled && next.mouse.enabled {
+        // Saving just the first sections of a file is valid TOML. Require an
+        // explicit opt-in before a reload can start interception.
+        let doc = toml_edit::ImDocument::parse(&text).map_err(|e| vec![e.to_string()])?;
+        next.mouse.enabled = doc
+            .as_table()
+            .get("mouse")
+            .and_then(|m| m.get("enabled"))
+            .and_then(toml_edit::Item::as_bool)
+            .unwrap_or(false);
     }
+    Ok(next)
+}
+
+pub(crate) fn reload_config() -> Result<(), Vec<String>> {
+    let was_enabled = CONFIG.read().unwrap().mouse.enabled;
+    let next = reload_candidate(&resolved_config_path(), was_enabled)?;
+    let level = if next.logging.level == "debug" {
+        crate::logger::LogLevel::Debug
+    } else {
+        crate::logger::LogLevel::Info
+    };
+    crate::logger::reconfigure(level, &next.logging.file_path).map_err(|e| vec![e])?;
+    i18n::apply_config_locale(&next.i18n.locale);
+    *CONFIG.write().unwrap() = next;
+    Ok(())
+}
+
+pub(crate) fn set_enabled_and_persist(enabled: bool) -> Result<(), Vec<String>> {
+    let result = persist_enabled(&resolved_config_path(), enabled);
+    // A broken file must never prevent a user from disabling interception.
+    if result.is_ok() || !enabled {
+        CONFIG.write().unwrap().mouse.enabled = enabled;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -566,7 +582,7 @@ line_height = 24
     }
 
     #[test]
-    fn line_height_out_of_range_drops_profile() {
+    fn line_height_out_of_range_rejects_entire_update() {
         let raw = r#"
 [mouse]
 enabled = false
@@ -581,11 +597,7 @@ line_height = 101
         assert_eq!(errs.len(), 1);
         assert!(errs[0].starts_with("mouse.profiles[0].line_height"));
 
-        let mut merged = Config::default();
-        merged.merge_valid(loaded, &errs);
-        assert_eq!(merged.mouse.profiles.len(), 1);
-        assert_eq!(merged.mouse.profiles[0].line_height, None);
-        assert_eq!(merged.mouse.profiles[0].line_count, Some(3));
+        assert!(parse_config(raw).is_err());
     }
 
     #[test]
@@ -624,7 +636,7 @@ line_height = 101
     }
 
     #[test]
-    fn invalid_button_map_keeps_scroll_settings() {
+    fn invalid_button_map_reports_bad_actions_and_unsupported_buttons() {
         let mut cfg = Config::default();
         cfg.mouse.profiles.clear();
         cfg.mouse.profiles.push(MouseProfile {
@@ -639,18 +651,12 @@ line_height = 101
         });
         let errs = cfg.validate();
 
-        assert_eq!(errs.len(), 1);
+        assert_eq!(errs.len(), 2);
         assert!(errs[0].starts_with("mouse.profiles[0].button_map.4"));
-
-        let mut merged = Config::default();
-        merged.merge_valid(cfg, &errs);
-
-        assert_eq!(merged.mouse.profiles.len(), 1);
-        assert_eq!(merged.mouse.profiles[0].reverse_scroll, Some(true));
-        assert_eq!(merged.mouse.profiles[0].line_count, Some(7));
-        let map = merged.mouse.profiles[0].button_map.as_ref().unwrap();
-        assert_eq!(map.len(), 1);
-        assert_eq!(map.get("3").map(String::as_str), Some("ctrl+left"));
+        assert!(errs[1].starts_with("mouse.profiles[0].button_map.9"));
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        assert!(parse_config(&raw).is_err());
+        assert_eq!(cfg.mouse.profiles[0].line_count, Some(7));
     }
 
     #[test]
@@ -672,13 +678,13 @@ line_height = 101
     }
 
     #[test]
-    fn parse_and_sanitize_rejects_malformed_toml_without_silent_default() {
+    fn parse_config_rejects_malformed_toml_without_silent_default() {
         let broken = "[mouse]\nenabled = true\n[[mouse.profiles\nline_count = ???\n";
-        assert!(parse_and_sanitize_toml(broken).is_err());
+        assert!(parse_config(broken).is_err());
     }
 
     #[test]
-    fn parse_and_sanitize_preserves_per_app_line_count_profiles() {
+    fn parse_config_preserves_per_app_line_count_profiles() {
         let raw = r#"
 [logging]
 level = "debug"
@@ -721,9 +727,7 @@ app_bundle_id = "com.apple.Notes"
 line_count = 2
 line_height = 24
 "#;
-        let (cfg, errs, needs_save) = parse_and_sanitize_toml(raw).unwrap();
-        assert!(errs.is_empty());
-        assert!(!needs_save);
+        let cfg = parse_config(raw).unwrap();
         assert_eq!(cfg.mouse.profiles.len(), 5);
         assert_eq!(cfg.mouse.profiles[2].line_count, Some(1));
         assert_eq!(cfg.mouse.profiles[3].line_count, Some(1));
@@ -781,5 +785,113 @@ line_height = 24
             resolve_config_path_from(None, None, "/Users/alice"),
             PathBuf::from("/Users/alice/.config/mouse-control/config.toml")
         );
+    }
+
+    use crate::test_support::TestDir;
+
+    #[test]
+    fn bad_input_survives_startup_reload_and_toggle_byte_for_byte() {
+        let dir = TestDir::new();
+        let path = dir.0.join("input.toml");
+        let cases: &[&[u8]] = &[
+            b"\xff\xfe\xfc123",
+            b"",
+            b" \n # only a comment",
+            b"[mouse",
+            b"[mouse]\nenabled = 'false'",
+            b"[mouse]\nenabeld = false",
+            b"[mouse]\nmodifier_delay_ms = 101",
+            b"[moues]\nenabled = false",
+            b"[[mouse.profiles]]\nline_cout = 1",
+            b"[[mouse.profiles]]\ndevice_product = 1",
+            b"[[mouse.profiles]]\nline_count=21 # keep\nbutton_map={3='cmd+p'}",
+            b"[[mouse.profiles]]\nbutton_map = { 5='ctrl+x' }",
+        ];
+        for &bytes in cases {
+            fs::write(&path, bytes).unwrap();
+            assert!(initialize(&path).is_err(), "accepted {bytes:?}");
+            assert!(read_config(&path).is_err());
+            assert!(persist_enabled(&path, true).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        assert!(initialize(&dir.0).is_err());
+        assert!(persist_enabled(&dir.0, false).is_err());
+    }
+
+    #[test]
+    fn only_first_launch_creates_defaults_and_never_clobbers_another_writer() {
+        let dir = TestDir::new();
+        let path = dir.0.join("nested/config.toml");
+        assert!(read_config(&path).is_err());
+        assert!(persist_enabled(&path, true).is_err());
+        assert!(!path.exists());
+        assert!(initialize(&path).unwrap().mouse.enabled);
+        assert!(read_config(&path).unwrap().mouse.enabled);
+        let valid = "[mouse]\nenabled = false";
+        fs::write(&path, valid).unwrap();
+        assert!(atomic_save(&path, "overwrite", None).is_err());
+        assert!(atomic_save(&path, "overwrite", Some("old")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn toggle_changes_only_the_value_and_preserves_links_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = TestDir::new();
+        let path = dir.0.join("config.toml");
+        let link = dir.0.join("linked.toml");
+        symlink(&path, &link).unwrap();
+        assert!(initialize(&link).is_err());
+        assert!(link.is_symlink());
+        assert!(!path.exists());
+        let text = "# true\r\n[mouse] # enabled\r\nenabled  = false   # test\r\n[[mouse.profiles]]\r\nline_count = 9\r\n";
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        persist_enabled(&link, true).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            text.replace("false", "true")
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(persist_enabled(&link, false).is_err());
+        assert!(read_config(&link).unwrap().mouse.enabled);
+    }
+
+    #[test]
+    fn toggle_supports_inline_dotted_and_missing_keys() {
+        for text in [
+            "mouse = { enabled = true } # hello",
+            "mouse.enabled = true # hello",
+            "mouse = { modifier_delay_ms = 1 } # hello",
+            "[logging] # hello\nlevel='info'",
+            "[[mouse.profiles]] # hello\nline_count=7",
+        ] {
+            let updated = update_enabled(text, false).unwrap();
+            assert!(updated.contains("# hello"));
+            assert!(!parse_config(&updated).unwrap().mouse.enabled, "{updated}");
+        }
+    }
+
+    #[test]
+    fn reload_requires_explicit_opt_in_when_disabled() {
+        let dir = TestDir::new();
+        let path = dir.0.join("config.toml");
+        for text in ["[logging]", "[mouse]", "mouse.profiles = []"] {
+            fs::write(&path, text).unwrap();
+            assert!(!reload_candidate(&path, false).unwrap().mouse.enabled);
+        }
+        fs::write(&path, "mouse.enabled=true").unwrap();
+        assert!(reload_candidate(&path, false).unwrap().mouse.enabled);
+    }
+
+    #[test]
+    fn bundled_example_loads() {
+        assert!(parse_config(include_str!("../config.toml")).is_ok());
     }
 }
