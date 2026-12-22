@@ -1,8 +1,7 @@
 use crate::log_debug;
-#[cfg(not(test))]
 use crate::mouse::ffi::{
-    self, CGEventCreateKeyboardEvent, CGEventGetFlags, CGEventPost, CGEventSetFlags,
-    CGEventSourceCreate, CGEventSourceRef, K_CG_EVENT_SOURCE_STATE_PRIVATE, K_CG_HID_EVENT_TAP,
+    self, CGEventCreateKeyboardEvent, CGEventGetFlags, CGEventSetFlags, CGEventSourceCreate,
+    CGEventSourceRef, K_CG_EVENT_SOURCE_STATE_PRIVATE,
 };
 use crate::mouse::ffi::{
     CGEventFlags, K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND,
@@ -21,23 +20,17 @@ use crate::mouse::ffi::{
     K_VK_LAUNCHPAD, K_VK_LEFT_ARROW, K_VK_MISSION_CONTROL, K_VK_OPTION, K_VK_PAGE_DOWN,
     K_VK_PAGE_UP, K_VK_RETURN, K_VK_RIGHT_ARROW, K_VK_SHIFT, K_VK_SPACE, K_VK_TAB, K_VK_UP_ARROW,
 };
-#[cfg(not(test))]
 use objc2::runtime::AnyObject;
-#[cfg(not(test))]
 use objc2::{class, sel};
-use std::collections::HashMap;
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PressedKey {
-
     pub modifiers: CGEventFlags,
     pub action: KeyAction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyAction {
-
     Keyboard { keycode: u16 },
 
     Media { nx_key: i32 },
@@ -109,7 +102,6 @@ fn modifier_keycode(name: &str) -> Option<u16> {
 }
 
 fn key_action(name: &str) -> Option<KeyAction> {
-
     if name.len() == 1 {
         let c = name.chars().next().unwrap();
         if let Some(kc) = letter_keycode(c) {
@@ -124,7 +116,6 @@ fn key_action(name: &str) -> Option<KeyAction> {
     }
 
     match name {
-
         "left" | "left_arrow" | "arrow_left" => Some(KeyAction::Keyboard {
             keycode: K_VK_LEFT_ARROW,
         }),
@@ -325,163 +316,85 @@ fn punctuation_keycode(c: char) -> Option<u16> {
     }
 }
 
-static HELD: std::sync::LazyLock<Mutex<HashMap<u32, PressedKey>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+mod queue;
+pub(crate) use queue::ButtonId;
+use queue::{Job, Queue};
 
-pub(crate) fn handle_down(button: u32, key: &PressedKey) {
-    let mut held = HELD.lock().unwrap();
-    if held.contains_key(&button) {
-        log_debug!(
-            "[buttons] button {} already held, ignoring repeated down",
-            button
-        );
-        return;
-    }
+static KEY_QUEUE: std::sync::OnceLock<Queue> = std::sync::OnceLock::new();
 
-    let held_elsewhere = held.values().fold(0, |acc, k| acc | k.modifiers);
-    held.insert(button, *key);
-    drop(held);
-    enqueue_step(*key, true, held_elsewhere);
-    log_debug!("[buttons] button {} down -> {:?}", button, key.action);
-}
-
-pub(crate) fn handle_up(button: u32) {
-    let mut held = HELD.lock().unwrap();
-    let Some(key) = held.remove(&button) else {
-        log_debug!(
-            "[buttons] button {} up without held state, ignoring",
-            button
-        );
-        return;
-    };
-
-    let held_elsewhere = held.values().fold(0, |acc, k| acc | k.modifiers);
-    drop(held);
-    enqueue_step(key, false, held_elsewhere);
-    log_debug!("[buttons] button {} up -> {:?}", button, key.action);
-}
-
-pub(crate) fn release_all() {
-    let mut held = HELD.lock().unwrap();
-    if held.is_empty() {
-        return;
-    }
-
-    let mods_used = held.values().fold(0, |acc, k| acc | k.modifiers);
-    let keys: Vec<PressedKey> = held.values().copied().collect();
-    let n = held.len();
-    held.clear();
-    drop(held);
-    enqueue_release_all(keys, mods_used);
-    log_debug!("[buttons] released {} held button(s)", n);
-}
-
-#[cfg(not(test))]
-enum KeyJob {
-    Step {
-        key: PressedKey,
-        down: bool,
-        held_elsewhere: CGEventFlags,
-    },
-    ReleaseAll {
-        keys: Vec<PressedKey>,
-        mods_used: CGEventFlags,
-    },
-    Flush(flume::Sender<()>),
-}
-
-#[cfg(not(test))]
-static KEY_TX: std::sync::OnceLock<flume::Sender<KeyJob>> = std::sync::OnceLock::new();
-
-#[cfg(not(test))]
-fn key_sender() -> &'static flume::Sender<KeyJob> {
-    KEY_TX.get_or_init(|| {
-        let (tx, rx) = flume::unbounded::<KeyJob>();
+pub(crate) fn start() {
+    let queue = KEY_QUEUE.get_or_init(|| {
+        let (queue, rx) = Queue::new();
+        let delay = queue.delay.clone();
         std::thread::Builder::new()
             .name("button-keys".into())
             .spawn(move || {
                 let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
+                if source.is_null() {
+                    crate::log_info!("[buttons] cannot create private keyboard source");
+                    return;
+                }
                 while let Ok(job) = rx.recv() {
-                    objc2::rc::autoreleasepool(|_| unsafe {
-                        match job {
-                            KeyJob::Step {
-                                key,
-                                down,
-                                held_elsewhere,
-                            } => post_key_event(source, &key, down, held_elsewhere),
-                            KeyJob::ReleaseAll { keys, mods_used } => {
-                                let mut remaining = mods_used;
-                                for key in &keys {
-                                    if let KeyAction::Keyboard { keycode } = key.action
-                                        && MODIFIER_KEYCODES.iter().any(|(_, vk)| *vk == keycode)
-                                    {
-                                        continue;
+                    match job {
+                        Job::Step(step) => objc2::rc::autoreleasepool(|_| {
+                            step.emit(&delay, |action, down, flags| unsafe {
+                                match action {
+                                    KeyAction::Keyboard { keycode } => {
+                                        post_simple_key(source, keycode, down, flags)
                                     }
-                                    post_key_event(source, key, false, remaining);
-                                }
-                                for key in &keys {
-                                    if let KeyAction::Keyboard { keycode } = key.action
-                                        && let Some((flag, _)) =
-                                            MODIFIER_KEYCODES.iter().find(|(_, vk)| *vk == keycode)
-                                    {
-                                        post_key_event(source, key, false, remaining);
-                                        remaining &= !*flag;
+                                    KeyAction::Media { nx_key } => {
+                                        post_media_event(nx_key, down, flags)
                                     }
                                 }
-                                for (flag, vk) in MODIFIER_KEYCODES {
-                                    if remaining & flag != 0 {
-                                        post_modifier_key(source, vk, flag, false, remaining);
-                                        remaining &= !flag;
-                                    }
-                                }
-                            }
-                            KeyJob::Flush(ack) => {
-                                let _ = ack.send(());
-                            }
+                            });
+                        }),
+                        Job::Flush(ack) => {
+                            let _ = ack.send(());
                         }
-                    });
+                    }
+                }
+                unsafe {
+                    crate::ffi::CFRelease(source);
                 }
             })
             .expect("failed to spawn button keys worker thread");
-        tx
-    })
-}
-
-#[cfg(not(test))]
-fn enqueue_step(key: PressedKey, down: bool, held_elsewhere: CGEventFlags) {
-    let _ = key_sender().send(KeyJob::Step {
-        key,
-        down,
-        held_elsewhere,
+        queue
     });
+    queue.set_stopped(false);
 }
 
-#[cfg(not(test))]
-fn enqueue_release_all(keys: Vec<PressedKey>, mods_used: CGEventFlags) {
-    let _ = key_sender().send(KeyJob::ReleaseAll { keys, mods_used });
-}
-
-#[cfg(not(test))]
-pub(crate) fn flush() {
-    if let Some(tx) = KEY_TX.get() {
-        let (ack_tx, ack_rx) = flume::bounded(1);
-        if tx.send(KeyJob::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(std::time::Duration::from_millis(250));
-        }
+pub(crate) fn stop_accepting() {
+    if let Some(queue) = KEY_QUEUE.get() {
+        queue.set_stopped(true);
     }
 }
 
-#[cfg(test)]
-fn enqueue_step(_key: PressedKey, _down: bool, _held_elsewhere: CGEventFlags) {}
+pub(crate) fn epoch() -> u64 {
+    KEY_QUEUE.get().map_or(0, Queue::epoch)
+}
 
-#[cfg(test)]
-fn enqueue_release_all(_keys: Vec<PressedKey>, _mods_used: CGEventFlags) {}
+pub(crate) fn handle_down(id: ButtonId, key: PressedKey, delay_ms: u32, epoch: u64) -> bool {
+    KEY_QUEUE
+        .get()
+        .is_some_and(|q| q.down(id, key, delay_ms, epoch))
+}
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn flush() {}
+pub(crate) fn handle_up(id: ButtonId) -> bool {
+    KEY_QUEUE.get().is_some_and(|q| q.up(id))
+}
 
-#[cfg(not(test))]
+pub(crate) fn release_all() {
+    if let Some(queue) = KEY_QUEUE.get() {
+        queue.release_all();
+    }
+}
+
+pub(crate) fn flush() {
+    if let Some(queue) = KEY_QUEUE.get() {
+        queue.flush();
+    }
+}
+
 const MODIFIER_KEYCODES: [(CGEventFlags, u16); 4] = [
     (K_CG_EVENT_FLAG_MASK_COMMAND, K_VK_COMMAND),
     (K_CG_EVENT_FLAG_MASK_CONTROL, K_VK_CONTROL),
@@ -490,70 +403,18 @@ const MODIFIER_KEYCODES: [(CGEventFlags, u16); 4] = [
 ];
 
 #[cfg(not(test))]
-unsafe fn post_key_event(
-    source: CGEventSourceRef,
-    key: &PressedKey,
-    down: bool,
-    held_elsewhere: CGEventFlags,
-) {
+unsafe fn submit(event: ffi::CGEventRef) {
     unsafe {
-        match key.action {
-            KeyAction::Keyboard { keycode } => {
-                let is_modifier_main = MODIFIER_KEYCODES.iter().any(|(_, vk)| *vk == keycode);
-                if down {
-                    let mut held = held_elsewhere;
-                    let mut pressed_any_modifier = false;
-                    if !is_modifier_main {
-                        for (flag, vk) in MODIFIER_KEYCODES {
-                            if key.modifiers & flag != 0 && held & flag == 0 {
-                                post_modifier_key(source, vk, flag, true, held);
-                                held |= flag;
-                                pressed_any_modifier = true;
-                            }
-                        }
-                    }
-
-                    if pressed_any_modifier {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    post_simple_key(
-                        source,
-                        keycode,
-                        true,
-                        effective_flags(key, true, held_elsewhere),
-                    );
-                } else {
-                    post_simple_key(
-                        source,
-                        keycode,
-                        false,
-                        effective_flags(key, false, held_elsewhere),
-                    );
-                    if !is_modifier_main {
-                        let mut held = held_elsewhere | key.modifiers;
-                        for (flag, vk) in MODIFIER_KEYCODES {
-                            if key.modifiers & flag != 0 && held_elsewhere & flag == 0 {
-                                post_modifier_key(source, vk, flag, false, held);
-                                held &= !flag;
-                            }
-                        }
-                    }
-                }
-            }
-            KeyAction::Media { nx_key } => {
-                post_media_event(nx_key, down);
-            }
-        }
+        ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, event);
     }
 }
 
-#[cfg(not(test))]
-unsafe fn post_simple_key(
-    source: CGEventSourceRef,
-    keycode: u16,
-    down: bool,
-    flags: CGEventFlags,
-) {
+#[cfg(test)]
+unsafe fn submit(_: ffi::CGEventRef) {
+    panic!("posting real input is disabled in tests");
+}
+
+unsafe fn post_simple_key(source: CGEventSourceRef, keycode: u16, down: bool, flags: CGEventFlags) {
     unsafe {
         let ev = CGEventCreateKeyboardEvent(source, keycode, if down { 1 } else { 0 });
         if ev.is_null() {
@@ -563,7 +424,7 @@ unsafe fn post_simple_key(
 
         let merged = merge_event_flags(CGEventGetFlags(ev), flags);
         CGEventSetFlags(ev, merged);
-        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+        submit(ev);
         crate::ffi::CFRelease(ev as *const std::ffi::c_void);
     }
 }
@@ -601,44 +462,10 @@ fn merge_event_flags(inherited: CGEventFlags, flags: CGEventFlags) -> CGEventFla
     base | flags | device_modifier_flags(flags)
 }
 
-#[cfg(not(test))]
-unsafe fn post_modifier_key(
-    source: CGEventSourceRef,
-    vk: u16,
-    flag: CGEventFlags,
-    down: bool,
-    held: CGEventFlags,
-) {
-    let flags = if down { held | flag } else { held & !flag };
-    unsafe { post_simple_key(source, vk, down, flags) };
-}
-
-fn effective_flags(key: &PressedKey, down: bool, held_elsewhere: CGEventFlags) -> CGEventFlags {
-    let mut flags = held_elsewhere | key.modifiers;
-    if let KeyAction::Keyboard { keycode } = key.action {
-        let own = match keycode {
-            K_VK_COMMAND => K_CG_EVENT_FLAG_MASK_COMMAND,
-            K_VK_CONTROL => K_CG_EVENT_FLAG_MASK_CONTROL,
-            K_VK_OPTION => K_CG_EVENT_FLAG_MASK_ALTERNATE,
-            K_VK_SHIFT => K_CG_EVENT_FLAG_MASK_SHIFT,
-            _ => 0,
-        };
-        if own != 0 {
-            if down {
-                flags |= own;
-            } else {
-                flags &= !own;
-            }
-        }
-    }
-    flags
-}
-
-#[cfg(not(test))]
-unsafe fn post_media_event(nx_key: i32, down: bool) {
+unsafe fn post_media_event(nx_key: i32, down: bool, flags: CGEventFlags) {
     let state: isize = if down { 0xa } else { 0xb };
     let data1: isize = ((nx_key as isize) << 16) | (state << 8);
-    let modifier_flags: u64 = if down { 0xa00 } else { 0xb00 };
+    let modifier_flags: u64 = flags | if down { 0xa00 } else { 0xb00 };
     unsafe {
         let event = ffi::objc_msgSend_create_system_event(
             class!(NSEvent) as *const objc2::runtime::AnyClass as *mut AnyObject,
@@ -660,7 +487,7 @@ unsafe fn post_media_event(nx_key: i32, down: bool) {
         ffi::objc_msgSend_retain(event, sel!(retain));
         let cg_event = ffi::objc_msgSend_cgevent(event, sel!(CGEvent));
         if !cg_event.is_null() {
-            CGEventPost(K_CG_HID_EVENT_TAP, cg_event);
+            submit(cg_event);
         }
         ffi::objc_msgSend_release(event, sel!(release));
     }
@@ -821,77 +648,6 @@ mod tests {
     }
 
     #[test]
-    fn down_up_pairs() {
-        let key = parse_action("cmd+left").unwrap();
-        handle_down(3, &key);
-        {
-            let held = HELD.lock().unwrap();
-            assert_eq!(held.get(&3), Some(&key));
-        }
-        handle_up(3);
-        {
-            let held = HELD.lock().unwrap();
-            assert!(!held.contains_key(&3));
-        }
-    }
-
-    #[test]
-    fn repeated_down_is_idempotent() {
-        let key = parse_action("ctrl+right").unwrap();
-        handle_down(4, &key);
-        handle_down(4, &key);
-        let held = HELD.lock().unwrap();
-        assert_eq!(held.len(), 1);
-        assert_eq!(held.get(&4), Some(&key));
-    }
-
-    #[test]
-    fn unexpected_up_is_safe() {
-        handle_up(3);
-        handle_up(4);
-        assert!(HELD.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn release_all_clears_held() {
-        let k1 = parse_action("cmd").unwrap();
-        let k2 = parse_action("opt+space").unwrap();
-        handle_down(3, &k1);
-        handle_down(4, &k2);
-        release_all();
-        assert!(HELD.lock().unwrap().is_empty());
-
-        handle_up(3);
-        handle_up(4);
-        assert!(HELD.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn effective_flags_handles_down_up_and_held_elsewhere() {
-        let k = parse_action("cmd").unwrap();
-        assert_eq!(effective_flags(&k, true, 0), K_CG_EVENT_FLAG_MASK_COMMAND);
-        assert_eq!(effective_flags(&k, false, 0), 0);
-        assert_eq!(
-            effective_flags(&k, false, K_CG_EVENT_FLAG_MASK_SHIFT),
-            K_CG_EVENT_FLAG_MASK_SHIFT
-        );
-
-        let k = parse_action("cmd+shift").unwrap();
-        assert_eq!(
-            effective_flags(&k, true, 0),
-            K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_SHIFT
-        );
-        assert_eq!(effective_flags(&k, false, 0), K_CG_EVENT_FLAG_MASK_COMMAND);
-
-        let k = parse_action("ctrl+right").unwrap();
-        assert_eq!(effective_flags(&k, true, 0), K_CG_EVENT_FLAG_MASK_CONTROL);
-        assert_eq!(
-            effective_flags(&k, false, K_CG_EVENT_FLAG_MASK_SHIFT),
-            K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_SHIFT
-        );
-    }
-
-    #[test]
     fn merge_event_flags_replaces_device_modifier_bits_and_keeps_arrow_bits() {
         let inherited_arrow = 0x20a0_0000 | K_CG_EVENT_FLAG_MASK_COMMAND | NX_DEVICE_LCMD_KEY_MASK;
         assert_eq!(
@@ -905,7 +661,6 @@ mod tests {
 
     #[test]
     fn system_defined_event_ffi_roundtrip() {
-
         unsafe {
             let event = ffi::objc_msgSend_create_system_event(
                 class!(NSEvent) as *const AnyClass as *mut AnyObject,

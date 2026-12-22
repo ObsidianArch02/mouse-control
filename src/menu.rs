@@ -80,7 +80,6 @@ pub(crate) extern "C" fn handle_mouse_enable_toggle(
         mouse::start();
         log_info!("Mouse control enabled via menu.");
     } else {
-        buttons::release_all();
         mouse::stop();
         log_info!("Mouse control disabled via menu.");
     }
@@ -96,8 +95,8 @@ pub(crate) fn perform_reload_config() {
     }
     log_info!("Config reloaded successfully.");
 
-    buttons::release_all();
     resolve::invalidate_cache();
+    buttons::release_all();
     let enabled = CONFIG.read().map(|c| c.mouse.enabled).unwrap_or(false);
     if enabled {
         mouse::start();
@@ -110,8 +109,6 @@ pub(crate) fn perform_reload_config() {
 pub(crate) fn perform_graceful_shutdown(reason: &str) {
     log_info!("{}", reason);
 
-    buttons::release_all();
-    buttons::flush();
     mouse::stop();
     crate::logger::flush();
     unsafe {

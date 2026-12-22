@@ -37,6 +37,7 @@ pub(crate) struct ResolvedMouse {
     pub disable_acceleration: bool,
 
     pub button_map: BTreeMap<u32, PressedKey>,
+    pub modifier_delay_ms: u32,
 }
 
 impl ResolvedMouse {
@@ -60,6 +61,7 @@ impl Default for ResolvedMouse {
             disable_acceleration: true,
 
             button_map: BTreeMap::new(),
+            modifier_delay_ms: 0,
         }
     }
 }
@@ -294,7 +296,7 @@ fn resolve_from(
     device: Option<DeviceKey>,
     app: Option<&AppIdentity>,
 ) -> ResolvedMouse {
-    let mut r = ResolvedMouse::default();
+    let mut r = ResolvedMouse { modifier_delay_ms: cfg.mouse.modifier_delay_ms, ..Default::default() };
     let mut scroll = r.scroll();
 
     for specificity in 0..=2u8 {

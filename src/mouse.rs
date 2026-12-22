@@ -21,10 +21,12 @@ pub(crate) fn start() {
 }
 
 pub(crate) fn stop() {
+    let mut guard = MOUSE_THREAD.lock().unwrap();
     event_tap::stop();
-    let handle = MOUSE_THREAD.lock().unwrap().take();
-    if let Some(h) = handle {
-        let _ = h.join();
+    if let Some(h) = guard.take() && h.join().is_err() {
+        log_info!("Mouse tap stopped unexpectedly.");
     }
+    buttons::release_all();
+    buttons::flush();
     log_info!("Mouse control disabled.");
 }

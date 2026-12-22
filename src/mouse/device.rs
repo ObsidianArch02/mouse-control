@@ -237,7 +237,6 @@ fn ensure_hid_runloop() -> Option<crate::mouse::ffi::CFRunLoopRef> {
     state.runloop
 }
 
-static LAST_ACTIVE_KEY: Mutex<Option<DeviceKey>> = Mutex::new(None);
 
 fn registry() -> &'static Mutex<DeviceRegistry> {
     REGISTRY.get_or_init(|| {
@@ -563,31 +562,33 @@ unsafe fn lookup_service_index(reg: &DeviceRegistry, sender: u64) -> Option<usiz
     }
 }
 
-pub(crate) fn device_from_cgevent(cg_event: crate::mouse::ffi::CGEventRef) -> Option<DeviceKey> {
+pub(crate) fn sender_id(cg_event: CGEventRef) -> u64 {
     unsafe {
-        let io = crate::mouse::ffi::CGEventCopyIOHIDEvent(cg_event);
-        if io.is_null() {
-            return last_active_key();
-        }
+        let io = CGEventCopyIOHIDEvent(cg_event);
+        if io.is_null() { return 0; }
         let sender = IOHIDEventGetSenderID(io);
         CFRelease(io as *const c_void);
-        if sender == 0 {
-            return last_active_key();
-        }
+        sender
+    }
+}
+
+pub(crate) fn device_from_cgevent(cg_event: CGEventRef) -> Option<DeviceKey> {
+    device_for_sender(sender_id(cg_event))
+}
+
+pub(crate) fn device_for_sender(sender:u64) -> Option<DeviceKey> {
+    if sender == 0 { return None; }
+    unsafe {
         let mut trigger_rebuild = false;
         {
             let mut reg = registry().lock().unwrap();
             if let Some(&key) = reg.by_registry_id.get(&sender) {
-                drop(reg);
-                *LAST_ACTIVE_KEY.lock().unwrap() = Some(key);
                 return Some(key);
             }
             if !reg.missed_senders.contains(&sender) {
                 if let Some(idx) = lookup_service_index(&reg, sender) {
                     let key = reg.devices[idx].key();
                     reg.by_registry_id.insert(sender, key);
-                    drop(reg);
-                    *LAST_ACTIVE_KEY.lock().unwrap() = Some(key);
                     return Some(key);
                 }
                 reg.missed_senders.insert(sender);
@@ -598,14 +599,6 @@ pub(crate) fn device_from_cgevent(cg_event: crate::mouse::ffi::CGEventRef) -> Op
             ensure_plug_worker();
             notify_plug_signal();
         }
-        last_active_key()
+        None
     }
-}
-
-fn last_active_key() -> Option<DeviceKey> {
-    let key = *LAST_ACTIVE_KEY.lock().unwrap();
-    key.and_then(|k| {
-        let reg = registry().lock().unwrap();
-        reg.devices.iter().find(|d| d.key() == k).map(|d| d.key())
-    })
 }

@@ -493,28 +493,28 @@ unsafe extern "C" fn mouse_event_tap_callback(
                 return event;
             }
 
+            let id = buttons::ButtonId { sender: device::sender_id(event), number:button_u32 };
+            if event_type == K_CG_EVENT_OTHER_MOUSE_UP {
+                return if buttons::handle_up(id) { std::ptr::null_mut() } else { event };
+            }
+            let epoch = buttons::epoch();
             let dev_key = if resolve::has_per_device_profiles() || debug_enabled {
-                device::device_from_cgevent(event)
+                device::device_for_sender(id.sender)
             } else {
                 None
             };
-            let app_key = app::active_identity();
-            let debug_app = if debug_enabled { app_key.clone() } else { None };
+            let app_key = if app::needs_cursor_window_lookup() {
+                let loc = CGEventGetLocation(event);
+                app::identity_at_point(loc.x,loc.y).or_else(app::active_identity)
+            } else {
+                app::active_identity()
+            };
             let resolved = resolve::resolve(dev_key, app_key);
-            if let Some(action) = resolved.button_map.get(&button_u32) {
-                log_debug!(
-                    "[mouse] button {}({}) mapped to {:?} (dev={:?}, app={:?})",
-                    button,
-                    button_name(button),
-                    action,
-                    dev_key,
-                    debug_app
-                );
-                if event_type == K_CG_EVENT_OTHER_MOUSE_DOWN {
-                    buttons::handle_down(button_u32, action);
-                } else {
-                    buttons::handle_up(button_u32);
-                }
+            if let Some(&action) = resolved.button_map.get(&button_u32)
+                && buttons::handle_down(id, action, resolved.modifier_delay_ms, epoch)
+            {
+                log_debug!("[mouse] button {}({}) mapped to {:?} (dev={:?})",
+                    button, button_name(button), action, dev_key);
                 return std::ptr::null_mut();
             }
             event
@@ -540,8 +540,7 @@ fn runloop_static() -> &'static Mutex<Option<ffi::CFRunLoopRef>> {
 static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn stop() {
-
-    buttons::release_all();
+    buttons::stop_accepting();
 
     STOP_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
     let rl = runloop_static().lock().unwrap().take();
@@ -558,6 +557,7 @@ pub(crate) fn start() -> thread::JoinHandle<()> {
         | (1u64 << K_CG_EVENT_OTHER_MOUSE_UP)
         | (1u64 << K_CG_EVENT_SCROLL_WHEEL);
 
+    buttons::start();
     STOP_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
 
     thread::Builder::new()
