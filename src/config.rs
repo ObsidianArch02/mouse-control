@@ -349,6 +349,18 @@ fn update_enabled(
     Ok(doc.to_string())
 }
 
+/// Preserve the first pre-toggle version alongside the resolved target.
+/// Never replace an existing backup, including a user's own file.
+fn backup_original(path: &Path) -> io::Result<()> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    name.push(".mouse-control.bak");
+    match fs::hard_link(path, path.with_file_name(name)) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
 /// Stage writes on the destination volume. On first launch a hard link
 /// publishes the completed file only if another writer has not created it.
 fn atomic_save(path: &Path, content: &str, original: Option<&str>) -> io::Result<()> {
@@ -388,6 +400,9 @@ fn atomic_save(path: &Path, content: &str, original: Option<&str>) -> io::Result
             // Avoid replacing a newer edit made while we were writing.
             if read_text(path)? != previous {
                 return Err(io::Error::other("configuration changed during save"));
+            }
+            if let Err(e) = backup_original(path) {
+                crate::log_info!("Could not back up {} before saving: {e}", path.display());
             }
             fs::rename(&tmp, path)?;
         } else {
@@ -921,6 +936,8 @@ line_height = 24
         let enabled = persist_enabled(&link, true).unwrap();
         assert!(enabled.enabled);
         assert_eq!(enabled.profiles[0].line_count, Some(9));
+        let backup = dir.0.join(".config.toml.mouse-control.bak");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), text);
         assert!(link.is_symlink());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -933,6 +950,22 @@ line_height = 24
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
         assert!(persist_enabled(&link, false).is_err());
         assert!(read_config(&link).unwrap().mouse.enabled);
+    }
+
+    #[test]
+    fn toggle_never_replaces_an_existing_backup() {
+        let dir = TestDir::new();
+        let path = dir.0.join("test.toml");
+        let backup = dir.0.join(".test.toml.mouse-control.bak");
+        let input = "[mouse]\nenabled = false";
+        fs::write(&path, input).unwrap();
+        persist_enabled(&path, false).unwrap();
+        assert!(!backup.exists());
+        fs::write(&backup, "user data").unwrap();
+        persist_enabled(&path, true).unwrap();
+        persist_enabled(&path, false).unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "user data");
+        assert_eq!(fs::read_to_string(&path).unwrap(), input);
     }
 
     #[test]
