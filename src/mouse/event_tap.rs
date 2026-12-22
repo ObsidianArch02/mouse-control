@@ -101,11 +101,32 @@ const HORIZONTAL: Axis = Axis {
 };
 
 impl Axis {
+    /// An output of zero means all original units were zero on this axis.
+    /// Leave that axis alone on the common single-axis wheel path.
+    #[inline]
+    unsafe fn write(self, event: CGEventRef, value: i64, unit: ScrollUnit) {
+        if value == 0 {
+            return;
+        }
+        let (lines, points, fixed) = match unit {
+            ScrollUnit::Pixel => (line_delta_from_point(value), value, value as f64 / 10.0),
+            ScrollUnit::Line => (value, value.saturating_mul(10), value as f64),
+        };
+        unsafe {
+            CGEventSetIntegerValueField(event, self.lines, lines);
+            CGEventSetIntegerValueField(event, self.points, points);
+            CGEventSetDoubleValueField(event, self.fixed, fixed);
+        }
+    }
+
     unsafe fn reverse(self, event: CGEventRef) {
         unsafe {
             let lines = CGEventGetIntegerValueField(event, self.lines);
             let points = CGEventGetIntegerValueField(event, self.points);
             let fixed = CGEventGetDoubleValueField(event, self.fixed);
+            if lines == 0 && points == 0 && fixed == 0.0 {
+                return;
+            }
             CGEventSetIntegerValueField(event, self.lines, lines.saturating_neg());
             CGEventSetIntegerValueField(event, self.points, points.saturating_neg());
             CGEventSetDoubleValueField(event, self.fixed, -fixed);
@@ -163,9 +184,7 @@ unsafe fn transform_wheel(event: CGEventRef, scroll: resolve::ResolvedScroll) {
                     HORIZONTAL.raw_points(event),
                     scroll,
                 );
-                if dy != 0 || dx != 0 {
-                    mutate_scroll_pixel_in_place(event, dy, dx);
-                }
+                apply_scroll_in_place(event, dy, dx, ScrollUnit::Pixel);
             }
             ScrollMode::Line | ScrollMode::Pixel | ScrollMode::Discrete => {
                 let (dy, dx, unit) = compute_delta(
@@ -173,7 +192,7 @@ unsafe fn transform_wheel(event: CGEventRef, scroll: resolve::ResolvedScroll) {
                     HORIZONTAL.direction(event),
                     scroll,
                 );
-                apply_scroll_in_place(event, dy, dx, unit);
+                apply_scroll_in_place(event, dy.into(), dx.into(), unit);
             }
         }
     }
@@ -188,60 +207,18 @@ fn line_delta_from_point(point: i64) -> i64 {
     }
 }
 
-unsafe fn mutate_scroll_pixel_in_place(event: CGEventRef, point_dy: i64, point_dx: i64) {
-    let line_dy = line_delta_from_point(point_dy);
-    let line_dx = line_delta_from_point(point_dx);
-    unsafe {
-        CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS, 1);
-        CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1, line_dy);
-        CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2, line_dx);
-        CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1, point_dy);
-        CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2, point_dx);
-        CGEventSetDoubleValueField(
-            event,
-            K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
-            point_dy as f64 / 10.0,
-        );
-        CGEventSetDoubleValueField(
-            event,
-            K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
-            point_dx as f64 / 10.0,
-        );
-        CGEventSetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA, MOS_SYNTHETIC_MARKER);
-    }
-}
-
-unsafe fn mutate_scroll_line_in_place(event: CGEventRef, dy: i32, dx: i32) {
-    let dy64 = dy as i64;
-    let dx64 = dx as i64;
-    unsafe {
-        CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1, dy64);
-        CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2, dx64);
-        CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1, dy64 * 10);
-        CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2, dx64 * 10);
-        CGEventSetDoubleValueField(
-            event,
-            K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
-            dy as f64,
-        );
-        CGEventSetDoubleValueField(
-            event,
-            K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
-            dx as f64,
-        );
-        CGEventSetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA, MOS_SYNTHETIC_MARKER);
-    }
-}
-
-unsafe fn apply_scroll_in_place(event: CGEventRef, dy: i32, dx: i32, unit: ScrollUnit) {
+#[inline]
+unsafe fn apply_scroll_in_place(event: CGEventRef, dy: i64, dx: i64, unit: ScrollUnit) {
     if dy == 0 && dx == 0 {
         return;
     }
     unsafe {
-        match unit {
-            ScrollUnit::Line => mutate_scroll_line_in_place(event, dy, dx),
-            ScrollUnit::Pixel => mutate_scroll_pixel_in_place(event, dy as i64, dx as i64),
+        if unit == ScrollUnit::Pixel {
+            CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS, 1);
         }
+        VERTICAL.write(event, dy, unit);
+        HORIZONTAL.write(event, dx, unit);
+        CGEventSetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA, MOS_SYNTHETIC_MARKER);
     }
 }
 
@@ -780,6 +757,102 @@ mod tests {
                 );
                 CFRelease(ev);
             }
+        }
+    }
+
+    #[test]
+    fn independent_axes_cover_raw_scaled_and_continuous_wheel_events() {
+        let deltas = [-7_i32, -1, 0, 1, 7];
+        let mut cases = 0;
+        for mode in [
+            ScrollMode::Default,
+            ScrollMode::Line,
+            ScrollMode::Pixel,
+            ScrollMode::Discrete,
+            ScrollMode::Continuous,
+        ] {
+            for reverse_scroll in [false, true] {
+                for line_count in [1, 3, 20] {
+                    for line_height in [None, Some(1), Some(20), Some(100)] {
+                        let scroll = resolve::ResolvedScroll {
+                            reverse_scroll,
+                            scroll_mode: mode,
+                            line_count,
+                            line_height,
+                        };
+                        for dy in deltas {
+                            for dx in deltas {
+                                if (dy, dx) != (0, 0) {
+                                    check_axes(dy, dx, scroll);
+                                    cases += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2880);
+    }
+
+    fn check_axes(dy: i32, dx: i32, scroll: resolve::ResolvedScroll) {
+        // Deliberately choose different line, point and fractional deltas.
+        // Neither the raw nor the continuous mode may infer all three from one.
+        let mode = scroll.scroll_mode;
+        let sign = if scroll.reverse_scroll { -1_i64 } else { 1 };
+        let pixel = mode == ScrollMode::Pixel
+            || mode == ScrollMode::Continuous
+            || (mode == ScrollMode::Line && scroll.line_height.is_some());
+        let axes = [(VERTICAL, i64::from(dy)), (HORIZONTAL, i64::from(dx))];
+        unsafe {
+            let event = CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, dy, dx, 0);
+            assert!(!event.is_null());
+            for (axis, v) in axes {
+                CGEventSetIntegerValueField(event, axis.points, v * 10 + 7 * v.signum());
+                CGEventSetDoubleValueField(event, axis.fixed, v as f64 + 0.25 * v.signum() as f64);
+            }
+            transform_wheel(event, scroll);
+            assert_eq!(
+                CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS) != 0,
+                pixel
+            );
+            for (axis, v) in axes {
+                let step = sign * v.signum() * i64::from(scroll.line_count);
+                let expected = if matches!(mode, ScrollMode::Default | ScrollMode::Continuous) {
+                    sign * (v * 10 + 7 * v.signum())
+                } else if pixel {
+                    step * i64::from(scroll.line_height.unwrap_or(20))
+                } else {
+                    step * 10
+                };
+                let lines = if mode == ScrollMode::Default {
+                    sign * v
+                } else if expected.abs() < 10 {
+                    expected.signum()
+                } else {
+                    expected / 10
+                };
+                let fixed = if mode == ScrollMode::Default {
+                    sign as f64 * (v as f64 + 0.25 * v.signum() as f64)
+                } else {
+                    expected as f64 / 10.0
+                };
+                assert_eq!(
+                    CGEventGetIntegerValueField(event, axis.points),
+                    expected,
+                    "{dy},{dx} {scroll:?}"
+                );
+                assert_eq!(
+                    CGEventGetIntegerValueField(event, axis.lines),
+                    lines,
+                    "{dy},{dx} {scroll:?}"
+                );
+                assert!(
+                    (CGEventGetDoubleValueField(event, axis.fixed) - fixed).abs() < 0.0001,
+                    "{dy},{dx} {scroll:?}"
+                );
+            }
+            CFRelease(event);
         }
     }
 
