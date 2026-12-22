@@ -50,7 +50,21 @@ impl Index {
             .localized_name
             .as_ref()
             .and_then(|id| self.names.get(id));
-        bundle.into_iter().chain(name).flatten().copied()
+        // Merge the two already ordered lists. A rule can match both
+        // bundle ID and application name, but it must only be applied once.
+        let mut bundles = bundle.into_iter().flatten().copied().peekable();
+        let mut names = name.into_iter().flatten().copied().peekable();
+        std::iter::from_fn(move || match (bundles.peek(), names.peek()) {
+            (None, _) => names.next(),
+            (_, None) => bundles.next(),
+            (Some(b), Some(n)) if n < b => names.next(),
+            (Some(b), Some(n)) => {
+                if b == n {
+                    names.next();
+                }
+                bundles.next()
+            }
+        })
     }
 
     pub(super) fn device(&self, (vid, pid): DeviceKey) -> impl Iterator<Item = usize> {
@@ -124,16 +138,23 @@ impl Profiles {
         // An app can match either identifier, while a device and app on
         // the same rule must both match. Preserve file order within each
         // specificity level, applying each rule at most once.
-        let mut candidates = app
+        let by_app = app
             .into_iter()
             .flat_map(|a| index.app(a))
-            .filter(|&i| super::device_matches(&self[i], device))
-            .chain(
-                device
-                    .into_iter()
-                    .flat_map(|d| index.device(d))
-                    .filter(|&i| !has_app_filter(&self[i])),
-            );
+            .filter(|&i| super::device_matches(&self[i], device));
+        if device.is_none() {
+            // With no device filter every remaining match has priority one.
+            for i in by_app {
+                visit(&self[i]);
+            }
+            return;
+        }
+        let mut candidates = by_app.chain(
+            device
+                .into_iter()
+                .flat_map(|d| index.device(d))
+                .filter(|&i| !has_app_filter(&self[i])),
+        );
         // A single matching profile needs neither a heap allocation nor a sort.
         let Some(first) = candidates.next() else {
             return;
@@ -145,7 +166,7 @@ impl Profiles {
         let mut found = vec![first, second];
         found.extend(candidates);
         found.sort_unstable_by_key(|&i| (profile_specificity(&self[i]), i));
-        found.dedup();
+
         for i in found {
             visit(&self[i]);
         }
