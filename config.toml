@@ -1,3 +1,4 @@
+# Example with four lines per notch in pixel mode. See README for first-launch defaults.
 [logging]
 level = "info"
 file_path = ""
@@ -7,6 +8,8 @@ locale = "auto"
 
 [mouse]
 enabled = true
+modifier_delay_ms = 0
+max_scroll_age_ms = 25
 
 [[mouse.profiles]]
 reverse_scroll = true
