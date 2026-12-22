@@ -119,7 +119,7 @@ pub struct MouseSection {
     pub modifier_delay_ms: u32,
     pub max_scroll_age_ms: u32,
 
-    pub profiles: Vec<MouseProfile>,
+    pub profiles: crate::mouse::resolve::Profiles,
 }
 
 impl Default for MouseSection {
@@ -128,7 +128,7 @@ impl Default for MouseSection {
             enabled: true,
             modifier_delay_ms: 0,
             max_scroll_age_ms: 25,
-            profiles: vec![MouseProfile::default_profile()],
+            profiles: vec![MouseProfile::default_profile()].into(),
         }
     }
 }

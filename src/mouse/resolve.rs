@@ -1,3 +1,6 @@
+mod profiles;
+pub(crate) use profiles::Profiles;
+
 use crate::app::AppIdentity;
 use crate::config::{CONFIG, Config, MouseProfile};
 use crate::mouse::buttons::{self, PressedKey};
@@ -111,7 +114,7 @@ impl ProfileInfo {
             max_scroll_age_ns: u64::from(cfg.mouse.max_scroll_age_ms) * 1_000_000,
             ..Self::default()
         };
-        for p in &cfg.mouse.profiles {
+        for p in cfg.mouse.profiles.iter() {
             info.per_app |= has_app_filter(p) && affects_window(p);
             if has_device_filter(p) {
                 info.per_device = true;
@@ -238,6 +241,11 @@ fn any_matches_per_app_profile_in<'a>(
     cfg: &Config,
     mut apps: impl Iterator<Item = &'a AppIdentity>,
 ) -> bool {
+    let rules = &cfg.mouse.profiles;
+    if let Some(index) = rules.index() {
+        return cfg.mouse.enabled
+            && apps.any(|app| index.app(app).any(|i| affects_window(&rules[i])));
+    }
     cfg.mouse.enabled
         && apps.any(|app| {
             cfg.mouse
@@ -256,6 +264,10 @@ pub(crate) fn any_matches_per_app_profile<'a>(apps: impl Iterator<Item = &'a App
 }
 
 fn device_matches_scroll_profile_in(cfg: &Config, device: DeviceKey) -> bool {
+    let rules = &cfg.mouse.profiles;
+    if let Some(index) = rules.index() {
+        return index.device(device).any(|i| affects_scroll(&rules[i]));
+    }
     cfg.mouse
         .profiles
         .iter()
@@ -365,14 +377,9 @@ fn resolve_scroll_from(
     app: Option<&AppIdentity>,
 ) -> ResolvedScroll {
     let mut scroll = ResolvedScroll::default();
-    for specificity in 0..=2u8 {
-        for p in &cfg.mouse.profiles {
-            if profile_specificity(p) != specificity || !matches(p, device, app) {
-                continue;
-            }
-            apply_scroll_fields(&mut scroll, p);
-        }
-    }
+    cfg.mouse
+        .profiles
+        .apply(device, app, |p| apply_scroll_fields(&mut scroll, p));
     scroll
 }
 
@@ -387,33 +394,28 @@ fn resolve_from(
     };
     let mut scroll = r.scroll();
 
-    for specificity in 0..=2u8 {
-        for p in &cfg.mouse.profiles {
-            if profile_specificity(p) != specificity || !matches(p, device, app) {
-                continue;
-            }
-            apply_scroll_fields(&mut scroll, p);
-            if let Some(ref ptr) = p.pointer
-                && let Some(da) = ptr.disable_acceleration
-            {
-                r.disable_acceleration = da;
-            }
+    cfg.mouse.profiles.apply(device, app, |p| {
+        apply_scroll_fields(&mut scroll, p);
+        if let Some(ref ptr) = p.pointer
+            && let Some(da) = ptr.disable_acceleration
+        {
+            r.disable_acceleration = da;
+        }
 
-            if let Some(ref map) = p.button_map {
-                for (btn, action) in map {
-                    let Ok(button) = btn.parse::<u32>() else {
-                        continue;
-                    };
-                    if !supports_button(button) {
-                        continue;
-                    }
-                    if let Some(key) = buttons::parse_action(action) {
-                        r.button_map.insert(button, key);
-                    }
+        if let Some(ref map) = p.button_map {
+            for (btn, action) in map {
+                let Ok(button) = btn.parse::<u32>() else {
+                    continue;
+                };
+                if !supports_button(button) {
+                    continue;
+                }
+                if let Some(key) = buttons::parse_action(action) {
+                    r.button_map.insert(button, key);
                 }
             }
         }
-    }
+    });
 
     r.reverse_scroll = scroll.reverse_scroll;
     r.scroll_mode = scroll.scroll_mode;
