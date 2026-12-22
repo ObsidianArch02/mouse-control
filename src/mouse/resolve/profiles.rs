@@ -124,12 +124,26 @@ impl Profiles {
         // An app can match either identifier, while a device and app on
         // the same rule must both match. Preserve file order within each
         // specificity level, applying each rule at most once.
-        let mut found: Vec<_> = app
+        let mut candidates = app
             .into_iter()
             .flat_map(|a| index.app(a))
-            .chain(device.into_iter().flat_map(|d| index.device(d)))
-            .filter(|&i| matches(&self[i], device, app))
-            .collect();
+            .filter(|&i| super::device_matches(&self[i], device))
+            .chain(
+                device
+                    .into_iter()
+                    .flat_map(|d| index.device(d))
+                    .filter(|&i| !has_app_filter(&self[i])),
+            );
+        // A single matching profile needs neither a heap allocation nor a sort.
+        let Some(first) = candidates.next() else {
+            return;
+        };
+        let Some(second) = candidates.next() else {
+            visit(&self[first]);
+            return;
+        };
+        let mut found = vec![first, second];
+        found.extend(candidates);
         found.sort_unstable_by_key(|&i| (profile_specificity(&self[i]), i));
         found.dedup();
         for i in found {

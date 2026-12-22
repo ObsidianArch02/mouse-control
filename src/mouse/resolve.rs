@@ -75,22 +75,27 @@ const CACHE_LIMIT: usize = 256;
 
 #[derive(Default)]
 struct ResolveCache {
-    entries: HashMap<ResolveCacheKey, Arc<ResolvedMouse>>,
-    order: VecDeque<ResolveCacheKey>,
+    // Share the key so the eviction queue never copies application strings.
+    entries: HashMap<Arc<ResolveCacheKey>, Arc<ResolvedMouse>>,
+    order: VecDeque<Arc<ResolveCacheKey>>,
 }
 
 impl ResolveCache {
     fn insert(&mut self, key: ResolveCacheKey, value: Arc<ResolvedMouse>) -> Arc<ResolvedMouse> {
-        if let Some(hit) = self.entries.get(&key) {
-            return Arc::clone(hit);
+        use std::collections::hash_map::Entry;
+
+        match self.entries.entry(Arc::new(key)) {
+            Entry::Occupied(hit) => return Arc::clone(hit.get()),
+            Entry::Vacant(slot) => {
+                self.order.push_back(Arc::clone(slot.key()));
+                slot.insert(Arc::clone(&value));
+            }
         }
-        if self.entries.len() == CACHE_LIMIT
+        if self.order.len() > CACHE_LIMIT
             && let Some(oldest) = self.order.pop_front()
         {
             self.entries.remove(&oldest);
         }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, Arc::clone(&value));
         value
     }
 }
