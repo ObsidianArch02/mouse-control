@@ -117,6 +117,7 @@ pub struct MouseSection {
     pub enabled: bool,
     /// Optional compatibility wait for applications that require a modifier lead-in.
     pub modifier_delay_ms: u32,
+    pub max_scroll_age_ms: u32,
 
     pub profiles: Vec<MouseProfile>,
 }
@@ -126,6 +127,7 @@ impl Default for MouseSection {
         Self {
             enabled: true,
             modifier_delay_ms: 0,
+            max_scroll_age_ms: 25,
             profiles: vec![MouseProfile::default_profile()],
         }
     }
@@ -153,6 +155,9 @@ impl Config {
             errs.push("mouse.modifier_delay_ms must be in 0..=100".into());
         }
 
+        if self.mouse.max_scroll_age_ms >= 10_000 {
+            errs.push("mouse.max_scroll_age_ms must be in 0..=9999".into());
+        }
         for (i, p) in self.mouse.profiles.iter().enumerate() {
             let prefix = format!("mouse.profiles[{i}]");
             if let Some(ref mode) = p.scroll_mode

@@ -63,6 +63,7 @@ unsafe extern "C" {
     pub(crate) fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     pub(crate) fn CGEventGetIntegerValueField(event: CGEventRef, field: i32) -> i64;
     pub(crate) fn CGEventSetIntegerValueField(event: CGEventRef, field: i32, value: i64);
+    pub(crate) fn CGEventGetDoubleValueField(event: CGEventRef, field: i32) -> f64;
     pub(crate) fn CGEventSetDoubleValueField(event: CGEventRef, field: i32, value: f64);
     pub(crate) fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
     #[cfg_attr(test, allow(dead_code))]

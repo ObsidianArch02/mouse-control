@@ -43,7 +43,6 @@ impl ScrollMode {
 
     #[allow(dead_code)]
     pub(crate) fn current() -> Self {
-
         let r = crate::mouse::resolve::resolve(None, crate::app::active_identity());
         r.scroll_mode
     }
@@ -59,69 +58,32 @@ pub(crate) fn compute_delta(
     dx: i64,
     r: crate::mouse::resolve::ResolvedScroll,
 ) -> (i32, i32, ScrollUnit) {
-    let mode = r.scroll_mode;
-    let flip = should_flip(r.reverse_scroll);
-
-    let (mut ndy, mut ndx, unit) = match mode {
-        ScrollMode::Default => (dy as i32, dx as i32, ScrollUnit::Line),
-        ScrollMode::Discrete => {
-            let sign_y = dy.signum();
-            let sign_x = dx.signum();
-            let line_count = r.line_count.clamp(1, crate::config::MAX_LINE_COUNT) as i64;
-            (
-                (sign_y * line_count) as i32,
-                (sign_x * line_count) as i32,
-                ScrollUnit::Line,
-            )
+    let height = match r.scroll_mode {
+        ScrollMode::Pixel => Some(r.line_height.unwrap_or(DEFAULT_LINE_HEIGHT)),
+        ScrollMode::Line => r.line_height,
+        ScrollMode::Discrete => None,
+        // Raw and continuous events use their own field-preserving paths.
+        ScrollMode::Default | ScrollMode::Continuous => {
+            let signed = |v: i64| {
+                let v = if r.reverse_scroll {
+                    v.saturating_neg()
+                } else {
+                    v
+                };
+                v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            };
+            return (signed(dy), signed(dx), ScrollUnit::Line);
         }
-        ScrollMode::Pixel => {
-            let sign_y = dy.signum();
-            let sign_x = dx.signum();
-            let h = r
-                .line_height
-                .unwrap_or(DEFAULT_LINE_HEIGHT)
-                .clamp(1, crate::config::MAX_LINE_HEIGHT) as i64;
-            let magnitude = r.line_count.clamp(1, crate::config::MAX_LINE_COUNT) as i64 * h;
-            (
-                (sign_y * magnitude) as i32,
-                (sign_x * magnitude) as i32,
-                ScrollUnit::Pixel,
-            )
-        }
-        ScrollMode::Line => {
-            let sign_y = dy.signum();
-            let sign_x = dx.signum();
-            match r.line_height {
-
-                Some(h) => {
-                    let magnitude = (r.line_count.clamp(1, crate::config::MAX_LINE_COUNT) as i64
-                        * h.clamp(1, crate::config::MAX_LINE_HEIGHT) as i64) as i32;
-                    (
-                        (sign_y * magnitude as i64) as i32,
-                        (sign_x * magnitude as i64) as i32,
-                        ScrollUnit::Pixel,
-                    )
-                }
-                None => {
-                    let line_count = r.line_count.clamp(1, crate::config::MAX_LINE_COUNT) as i64;
-                    (
-                        (sign_y * line_count) as i32,
-                        (sign_x * line_count) as i32,
-                        ScrollUnit::Line,
-                    )
-                }
-            }
-        }
-
-        ScrollMode::Continuous => (dy as i32, dx as i32, ScrollUnit::Line),
     };
-
-    if flip {
-        ndy = -ndy;
-        ndx = -ndx;
-    }
-
-    (ndy, ndx, unit)
+    let unit = if height.is_some() {
+        ScrollUnit::Pixel
+    } else {
+        ScrollUnit::Line
+    };
+    let count = r.line_count.clamp(1, crate::config::MAX_LINE_COUNT);
+    let size = height.unwrap_or(1).clamp(1, crate::config::MAX_LINE_HEIGHT);
+    let step = (count * size) as i32 * if should_flip(r.reverse_scroll) { -1 } else { 1 };
+    (dy.signum() as i32 * step, dx.signum() as i32 * step, unit)
 }
 
 pub(crate) fn compute_continuous_delta(
@@ -132,8 +94,8 @@ pub(crate) fn compute_continuous_delta(
     let flip = should_flip(r.reverse_scroll);
     let (mut ndy, mut ndx) = (point_dy, point_dx);
     if flip {
-        ndy = -ndy;
-        ndx = -ndx;
+        ndy = ndy.saturating_neg();
+        ndx = ndx.saturating_neg();
     }
     (ndy, ndx)
 }
@@ -144,7 +106,6 @@ mod tests {
 
     #[test]
     fn flip_equals_user_reverse() {
-
         assert!(!should_flip(false));
 
         assert!(should_flip(true));

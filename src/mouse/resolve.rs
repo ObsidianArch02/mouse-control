@@ -80,6 +80,14 @@ const FLAG_DEVICE_SCROLL: u8 = 1 << 3;
 static APP_PROFILE_FLAGS: AtomicU8 = AtomicU8::new(0);
 static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+static MAX_SCROLL_AGE: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(||
+    AtomicU64::new(CONFIG.read().unwrap().mouse.max_scroll_age_ms as u64 * 1_000_000)
+);
+
+pub(crate) fn max_scroll_age_ns() -> u64 {
+    MAX_SCROLL_AGE.load(Ordering::Relaxed)
+}
+
 pub(crate) fn config_generation() -> u64 {
     CONFIG_GENERATION.load(Ordering::Acquire)
 }
@@ -90,6 +98,7 @@ pub(crate) fn resolve_scroll_for_app(app: Option<&AppIdentity>) -> ResolvedScrol
 }
 
 pub(crate) fn invalidate_cache() {
+    MAX_SCROLL_AGE.store(CONFIG.read().unwrap().mouse.max_scroll_age_ms as u64 * 1_000_000, Ordering::Release);
     APP_PROFILE_FLAGS.store(0, Ordering::Release);
     CONFIG_GENERATION.fetch_add(1, Ordering::Release);
     if let Ok(mut c) = CACHE.lock() {

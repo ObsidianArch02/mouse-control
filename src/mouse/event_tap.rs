@@ -1,27 +1,27 @@
-use crate::app::{self, AppIdentity};
+use crate::app;
 use crate::ffi::CFRelease;
 use crate::mouse::buttons;
 use crate::mouse::device;
 use crate::mouse::ffi::{
-    self, is_synthetic_scroll_marker, tap_location, tap_options, tap_placement,
-    CFRunLoopGetCurrent, CGEventFlags, CGEventGetFlags, CGEventGetIntegerValueField,
-    CGEventGetLocation, CGEventGetTimestamp, CGEventMask, CGEventRef, CGEventSetDoubleValueField,
-    CGEventSetIntegerValueField, CGEventTapProxy, CGEventType, CLOCK_UPTIME_RAW,
-    K_CG_EVENT_SOURCE_USER_DATA, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
+    self, CFRunLoopGetCurrent, CGEventFlags, CGEventGetDoubleValueField, CGEventGetFlags,
+    CGEventGetIntegerValueField, CGEventGetLocation, CGEventGetTimestamp, CGEventMask, CGEventRef,
+    CGEventSetDoubleValueField, CGEventSetIntegerValueField, CGEventTapProxy, CGEventType,
+    CLOCK_UPTIME_RAW, K_CG_EVENT_SOURCE_USER_DATA, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
     K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2, K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
     K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
     K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
-    MOS_SYNTHETIC_MARKER, clock_gettime_nsec_np,
+    MOS_SYNTHETIC_MARKER, clock_gettime_nsec_np, is_synthetic_scroll_marker, tap_location,
+    tap_options, tap_placement,
 };
 use crate::mouse::resolve;
-use crate::mouse::scrolling::{compute_continuous_delta, compute_delta, ScrollMode, ScrollUnit};
+use crate::mouse::scrolling::{ScrollMode, ScrollUnit, compute_continuous_delta, compute_delta};
 use crate::{log_debug, log_info};
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::{Mutex, Condvar};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 const K_CG_EVENT_OTHER_MOUSE_DOWN: CGEventType = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: CGEventType = 26;
@@ -29,11 +29,7 @@ const K_CG_EVENT_SCROLL_WHEEL: CGEventType = 22;
 
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: i32 = 3;
 
-const MAX_SCROLL_EVENT_AGE_NS: u64 = 25_000_000;
 const MAX_SANE_EVENT_AGE_NS: u64 = 10_000_000_000;
-const MIN_SCROLL_INTERVAL_NS: u64 = 8_000_000;
-const SOURCE_CADENCE_TOLERANCE_NS: u64 = 250_000;
-const DISPATCH_JITTER_TOLERANCE_NS: u64 = 2_000_000;
 const TIMEOUT_BURST_LIMIT: usize = 5;
 const TIMEOUT_WINDOW_NS: u64 = 10_000_000_000;
 const REENABLE_COOLDOWN_NS: u64 = 2_000_000_000;
@@ -78,58 +74,108 @@ impl TapTimeoutGuard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScrollDropDecision {
-    Allow,
-    DropStale(u64),
-    DropRateLimit(u64),
+/// Each callback edits the original event, without generating extra wheel
+/// traffic. A minimum inter-arrival interval loses ticks, reversals and events
+/// from the second mouse. Only reject genuinely backlogged timestamps.
+fn stale_age(now: u64, timestamp: u64, limit: u64) -> Option<u64> {
+    let age = now.saturating_sub(timestamp);
+    (limit != 0 && timestamp != 0 && age > limit && age < MAX_SANE_EVENT_AGE_NS).then_some(age)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct ScrollDropGate {
-    last_emitted_ns: u64,
-    last_event_ns: u64,
+#[derive(Clone, Copy)]
+struct Axis {
+    lines: i32,
+    points: i32,
+    fixed: i32,
 }
 
-impl ScrollDropGate {
-    const fn new() -> Self {
-        Self {
-            last_emitted_ns: 0,
-            last_event_ns: 0,
+const VERTICAL: Axis = Axis {
+    lines: K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
+    points: K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
+    fixed: K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
+};
+const HORIZONTAL: Axis = Axis {
+    lines: K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
+    points: K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
+    fixed: K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
+};
+
+impl Axis {
+    unsafe fn reverse(self, event: CGEventRef) {
+        unsafe {
+            let lines = CGEventGetIntegerValueField(event, self.lines);
+            let points = CGEventGetIntegerValueField(event, self.points);
+            let fixed = CGEventGetDoubleValueField(event, self.fixed);
+            CGEventSetIntegerValueField(event, self.lines, lines.saturating_neg());
+            CGEventSetIntegerValueField(event, self.points, points.saturating_neg());
+            CGEventSetDoubleValueField(event, self.fixed, -fixed);
         }
     }
 
-    fn evaluate(&mut self, now_ns: u64, ev_ts_ns: u64) -> ScrollDropDecision {
-        if ev_ts_ns > 0 && now_ns > ev_ts_ns {
-            let age_ns = now_ns - ev_ts_ns;
-            if age_ns > MAX_SCROLL_EVENT_AGE_NS && age_ns < MAX_SANE_EVENT_AGE_NS {
-                return ScrollDropDecision::DropStale(age_ns);
+    unsafe fn direction(self, event: CGEventRef) -> i64 {
+        unsafe {
+            let lines = CGEventGetIntegerValueField(event, self.lines);
+            if lines != 0 {
+                return lines.signum();
+            }
+            let points = CGEventGetIntegerValueField(event, self.points);
+            if points != 0 {
+                return points.signum();
+            }
+            let fixed = CGEventGetDoubleValueField(event, self.fixed);
+            i64::from(fixed > 0.) - i64::from(fixed < 0.)
+        }
+    }
+
+    unsafe fn raw_points(self, event: CGEventRef) -> i64 {
+        unsafe {
+            let points = CGEventGetIntegerValueField(event, self.points);
+            if points != 0 {
+                return points;
+            }
+            let lines = CGEventGetIntegerValueField(event, self.lines);
+            if lines != 0 {
+                return lines.saturating_mul(10);
+            }
+            let fixed = CGEventGetDoubleValueField(event, self.fixed);
+            let rounded = (fixed * 10.).round() as i64;
+            if rounded == 0 && fixed != 0. {
+                fixed.signum() as i64
+            } else {
+                rounded
             }
         }
-        if self.last_emitted_ns > 0 && now_ns >= self.last_emitted_ns {
-            let dt_ns = now_ns - self.last_emitted_ns;
-            let on_schedule = self.last_event_ns != 0
-                && ev_ts_ns > 0
-                && ev_ts_ns <= now_ns
-                && ev_ts_ns.saturating_sub(self.last_event_ns)
-                    >= MIN_SCROLL_INTERVAL_NS - SOURCE_CADENCE_TOLERANCE_NS;
-            let min_dt_ns = if on_schedule {
-                MIN_SCROLL_INTERVAL_NS - DISPATCH_JITTER_TOLERANCE_NS
-            } else {
-                MIN_SCROLL_INTERVAL_NS
-            };
-            if dt_ns < min_dt_ns {
-                return ScrollDropDecision::DropRateLimit(dt_ns);
+    }
+}
+
+unsafe fn transform_wheel(event: CGEventRef, scroll: resolve::ResolvedScroll) {
+    unsafe {
+        match scroll.scroll_mode {
+            ScrollMode::Default => {
+                if scroll.reverse_scroll {
+                    VERTICAL.reverse(event);
+                    HORIZONTAL.reverse(event);
+                }
+            }
+            ScrollMode::Continuous => {
+                let (dy, dx) = compute_continuous_delta(
+                    VERTICAL.raw_points(event),
+                    HORIZONTAL.raw_points(event),
+                    scroll,
+                );
+                if dy != 0 || dx != 0 {
+                    mutate_scroll_pixel_in_place(event, dy, dx);
+                }
+            }
+            ScrollMode::Line | ScrollMode::Pixel | ScrollMode::Discrete => {
+                let (dy, dx, unit) = compute_delta(
+                    VERTICAL.direction(event),
+                    HORIZONTAL.direction(event),
+                    scroll,
+                );
+                apply_scroll_in_place(event, dy, dx, unit);
             }
         }
-        self.last_emitted_ns = now_ns;
-        self.last_event_ns =
-            if ev_ts_ns > 0 && ev_ts_ns <= now_ns && now_ns - ev_ts_ns <= MAX_SCROLL_EVENT_AGE_NS {
-                ev_ts_ns
-            } else {
-                0
-            };
-        ScrollDropDecision::Allow
     }
 }
 
@@ -257,19 +303,9 @@ fn log_button_event_diag(
     }
 }
 
-fn scroll_app_at_cursor(x: f64, y: f64) -> Option<AppIdentity> {
-    if !app::needs_cursor_window_lookup() {
-        return None;
-    }
-    app::identity_at_point(x, y)
-}
-
 thread_local! {
     static CURRENT_TAP: Cell<ffi::CFMachPortRef> = const {
         Cell::new(std::ptr::null_mut())
-    };
-    static SCROLL_GATE: Cell<ScrollDropGate> = const {
-        Cell::new(ScrollDropGate::new())
     };
     static TAP_TIMEOUT_GUARD: Cell<TapTimeoutGuard> = const {
         Cell::new(TapTimeoutGuard::new())
@@ -290,7 +326,6 @@ unsafe extern "C" fn mouse_event_tap_callback(
             || event_type == ffi::K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
         {
             buttons::release_all();
-            SCROLL_GATE.with(|c| c.set(ScrollDropGate::new()));
             if !CONTROLLER.stopped() {
                 let tap = CURRENT_TAP.with(|c| c.get());
                 if !tap.is_null() {
@@ -340,145 +375,52 @@ unsafe extern "C" fn mouse_event_tap_callback(
                 return event;
             }
 
-            let debug_enabled = crate::logger::enabled(crate::logger::LogLevel::Debug);
-            let now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            let ev_ts_ns = CGEventGetTimestamp(event);
-            let decision = SCROLL_GATE.with(|cell| {
-                let mut gate = cell.get();
-                let d = gate.evaluate(now_ns, ev_ts_ns);
-                cell.set(gate);
-                d
-            });
-            match decision {
-                ScrollDropDecision::Allow => {}
-                ScrollDropDecision::DropStale(age_ns) => {
-                    if debug_enabled {
-                        log_debug!("[mouse] scroll dropped stale age={}us", age_ns / 1000);
-                    }
-                    return std::ptr::null_mut();
-                }
-                ScrollDropDecision::DropRateLimit(dt_ns) => {
-                    if debug_enabled {
-                        log_debug!("[mouse] scroll dropped rate_limit dt={}us", dt_ns / 1000);
-                    }
-                    return std::ptr::null_mut();
-                }
+            let max_age = resolve::max_scroll_age_ns();
+            if max_age != 0
+                && let Some(age) = stale_age(
+                    clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+                    CGEventGetTimestamp(event),
+                    max_age,
+                )
+            {
+                log_debug!("[mouse] scroll dropped stale age={}us", age / 1000);
+                return std::ptr::null_mut();
             }
 
-            let line_deltas = || {
-                (
-                    CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
-                    CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2),
-                )
-            };
-
+            let debug_enabled = crate::logger::enabled(crate::logger::LogLevel::Debug);
             let dev_key = if debug_enabled || resolve::has_per_device_scroll_profiles() {
                 device::device_from_cgevent(event)
             } else {
                 None
             };
-            if !debug_enabled && !dev_key.is_some_and(resolve::device_matches_scroll_profile) {
-                let scroll = if app::needs_cursor_window_lookup() {
-                    let loc = CGEventGetLocation(event);
-                    app::scroll_at_point_or_active(loc.x, loc.y)
-                } else {
-                    app::active_scroll()
-                };
-                if scroll.scroll_mode == ScrollMode::Continuous {
-                    let raw_point_dy = CGEventGetIntegerValueField(
-                        event,
-                        K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
-                    );
-                    let raw_point_dx = CGEventGetIntegerValueField(
-                        event,
-                        K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
-                    );
-                    let (point_dy, point_dx) = if raw_point_dy == 0 && raw_point_dx == 0 {
-                        let (dy, dx) = line_deltas();
-                        (dy * 10, dx * 10)
-                    } else {
-                        (raw_point_dy, raw_point_dx)
-                    };
-                    let (ndy, ndx) = compute_continuous_delta(point_dy, point_dx, scroll);
-                    if ndy != 0 || ndx != 0 {
-                        mutate_scroll_pixel_in_place(event, ndy, ndx);
-                    }
-                } else {
-                    let (dy, dx) = line_deltas();
-                    let (ndy, ndx, unit) = compute_delta(dy, dx, scroll);
-                    apply_scroll_in_place(event, ndy, ndx, unit);
-                }
-                return event;
-            }
-
-            let loc = CGEventGetLocation(event);
-            let app_key = scroll_app_at_cursor(loc.x, loc.y).or_else(app::active_identity);
-            let debug_app = if debug_enabled { app_key.clone() } else { None };
-            let resolved = resolve::resolve(dev_key, app_key);
-            let scroll = resolved.scroll();
-
-            if scroll.scroll_mode == ScrollMode::Continuous {
-                let raw_point_dy =
-                    CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
-                let raw_point_dx =
-                    CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2);
-                let cached_line = if (raw_point_dy == 0 && raw_point_dx == 0) || debug_enabled {
-                    Some(line_deltas())
-                } else {
-                    None
-                };
-                let (point_dy, point_dx) = if raw_point_dy == 0 && raw_point_dx == 0 {
-                    let (dy, dx) = cached_line.unwrap_or((0, 0));
-                    (dy * 10, dx * 10)
-                } else {
-                    (raw_point_dy, raw_point_dx)
-                };
-                let (ndy, ndx) = compute_continuous_delta(point_dy, point_dx, scroll);
-                if debug_enabled {
-                    let (dy, dx) = cached_line.unwrap_or((0, 0));
-                    let flags = CGEventGetFlags(event);
-                    log_debug!(
-                        "[mouse] scroll dev={:?} app={:?} cursor=({:.0},{:.0}) dy={} dx={} mode=continuous out=({},{},cont) flags=0x{:x} reverse={}",
-                        dev_key,
-                        debug_app,
-                        loc.x,
-                        loc.y,
-                        dy,
-                        dx,
-                        ndy,
-                        ndx,
-                        flags,
-                        scroll.reverse_scroll
-                    );
-                }
-                if ndy != 0 || ndx != 0 {
-                    mutate_scroll_pixel_in_place(event, ndy, ndx);
-                }
+            let scroll = if debug_enabled
+                || dev_key.is_some_and(resolve::device_matches_scroll_profile)
+            {
+                let loc = CGEventGetLocation(event);
+                let app_key = app::identity_at_point(loc.x, loc.y).or_else(app::active_identity);
+                log_debug!(
+                    "[mouse] scroll dev={dev_key:?} app={app_key:?} cursor=({:.0},{:.0}) flags=0x{:x}",
+                    loc.x,
+                    loc.y,
+                    CGEventGetFlags(event)
+                );
+                resolve::resolve(dev_key, app_key).scroll()
+            } else if app::needs_cursor_window_lookup() {
+                let loc = CGEventGetLocation(event);
+                app::scroll_at_point_or_active(loc.x, loc.y)
             } else {
-                let (dy, dx) = line_deltas();
-                let (ndy, ndx, unit) = compute_delta(dy, dx, scroll);
-                if debug_enabled {
-                    let flags = CGEventGetFlags(event);
-                    log_debug!(
-                        "[mouse] scroll dev={:?} app={:?} cursor=({:.0},{:.0}) dy={} dx={} mode={} lc={} lh={:?} out=({},{},{:?}) flags=0x{:x} reverse={}",
-                        dev_key,
-                        debug_app,
-                        loc.x,
-                        loc.y,
-                        dy,
-                        dx,
-                        scroll.scroll_mode.as_str(),
-                        scroll.line_count,
-                        scroll.line_height,
-                        ndy,
-                        ndx,
-                        unit,
-                        flags,
-                        scroll.reverse_scroll
-                    );
-                }
-                apply_scroll_in_place(event, ndy, ndx, unit);
-            }
+                app::active_scroll()
+            };
+            transform_wheel(event, scroll);
+            log_debug!(
+                "[mouse] scroll mode={} lc={} lh={:?} reverse={} output points=({},{})",
+                scroll.scroll_mode.as_str(),
+                scroll.line_count,
+                scroll.line_height,
+                scroll.reverse_scroll,
+                CGEventGetIntegerValueField(event, VERTICAL.points),
+                CGEventGetIntegerValueField(event, HORIZONTAL.points)
+            );
             event
         } else if event_type == K_CG_EVENT_OTHER_MOUSE_DOWN
             || event_type == K_CG_EVENT_OTHER_MOUSE_UP
@@ -495,9 +437,16 @@ unsafe extern "C" fn mouse_event_tap_callback(
                 return event;
             }
 
-            let id = buttons::ButtonId { sender: device::sender_id(event), number:button_u32 };
+            let id = buttons::ButtonId {
+                sender: device::sender_id(event),
+                number: button_u32,
+            };
             if event_type == K_CG_EVENT_OTHER_MOUSE_UP {
-                return if buttons::handle_up(id) { std::ptr::null_mut() } else { event };
+                return if buttons::handle_up(id) {
+                    std::ptr::null_mut()
+                } else {
+                    event
+                };
             }
             let epoch = buttons::epoch();
             let dev_key = if resolve::has_per_device_profiles() || debug_enabled {
@@ -507,7 +456,7 @@ unsafe extern "C" fn mouse_event_tap_callback(
             };
             let app_key = if app::needs_cursor_window_lookup() {
                 let loc = CGEventGetLocation(event);
-                app::identity_at_point(loc.x,loc.y).or_else(app::active_identity)
+                app::identity_at_point(loc.x, loc.y).or_else(app::active_identity)
             } else {
                 app::active_identity()
             };
@@ -515,8 +464,13 @@ unsafe extern "C" fn mouse_event_tap_callback(
             if let Some(&action) = resolved.button_map.get(&button_u32)
                 && buttons::handle_down(id, action, resolved.modifier_delay_ms, epoch)
             {
-                log_debug!("[mouse] button {}({}) mapped to {:?} (dev={:?})",
-                    button, button_name(button), action, dev_key);
+                log_debug!(
+                    "[mouse] button {}({}) mapped to {:?} (dev={:?})",
+                    button,
+                    button_name(button),
+                    action,
+                    dev_key
+                );
                 return std::ptr::null_mut();
             }
             event
@@ -549,7 +503,11 @@ struct Controller {
 
 impl Controller {
     const fn new() -> Self {
-        Self { stopped: AtomicBool::new(false), wake: Mutex::new(None), cancelled: Condvar::new() }
+        Self {
+            stopped: AtomicBool::new(false),
+            wake: Mutex::new(None),
+            cancelled: Condvar::new(),
+        }
     }
 
     fn stopped(&self) -> bool {
@@ -570,24 +528,34 @@ impl Controller {
         }
     }
 
-    fn wait_to_retry(&self, duration:Duration) -> bool {
-        let _result = self.cancelled.wait_timeout_while(
-            self.wake.lock().unwrap(), duration, |_| !self.stopped()
-        ).unwrap();
+    fn wait_to_retry(&self, duration: Duration) -> bool {
+        let _result = self
+            .cancelled
+            .wait_timeout_while(self.wake.lock().unwrap(), duration, |_| !self.stopped())
+            .unwrap();
         !self.stopped()
     }
 
     fn run_with_stop_source(&self, run: impl FnOnce()) {
         unsafe extern "C" fn interrupt(_: *mut c_void) {
-            unsafe { ffi::CFRunLoopStop(CFRunLoopGetCurrent()); }
+            unsafe {
+                ffi::CFRunLoopStop(CFRunLoopGetCurrent());
+            }
         }
 
         unsafe {
             let runloop = CFRunLoopGetCurrent();
             let mut ctx = ffi::CFRunLoopSourceContext {
-                version: 0, info: std::ptr::null_mut(), retain: None, release: None,
-                copy_description: None, equal: None, hash: None, schedule: None,
-                cancel: None, perform: Some(interrupt),
+                version: 0,
+                info: std::ptr::null_mut(),
+                retain: None,
+                release: None,
+                copy_description: None,
+                equal: None,
+                hash: None,
+                schedule: None,
+                cancel: None,
+                perform: Some(interrupt),
             };
             let source = ffi::CFRunLoopSourceCreate(std::ptr::null_mut(), -1, &mut ctx);
             if source.is_null() {
@@ -596,7 +564,9 @@ impl Controller {
             }
             ffi::CFRunLoopAddSource(runloop, source, ffi::kCFRunLoopDefaultMode);
             *self.wake.lock().unwrap() = Some(Wake { runloop, source });
-            if !self.stopped() { run(); }
+            if !self.stopped() {
+                run();
+            }
             self.wake.lock().unwrap().take();
             ffi::CFRunLoopRemoveSource(runloop, source, ffi::kCFRunLoopDefaultMode);
             CFRelease(source);
@@ -636,7 +606,9 @@ unsafe fn run_tap(tap: ffi::CFMachPortRef) {
                 }
                 let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 let remaining = Duration::from_nanos(reenable_at.saturating_sub(now));
-                if !CONTROLLER.wait_to_retry(remaining) { break; }
+                if !CONTROLLER.wait_to_retry(remaining) {
+                    break;
+                }
                 ffi::CGEventTapEnable(tap, true);
                 log_info!("[mouse] event tap re-enabled after cooldown.");
             }
@@ -699,82 +671,107 @@ mod tests {
     const MS: u64 = 1_000_000;
 
     #[test]
-    fn scroll_drop_gate_allows_fresh_events_at_normal_cadence() {
-        let mut gate = ScrollDropGate::new();
-        assert_eq!(gate.evaluate(100 * MS, 99 * MS), ScrollDropDecision::Allow);
-        assert_eq!(gate.evaluate(108 * MS, 107 * MS), ScrollDropDecision::Allow);
-        assert_eq!(gate.evaluate(120 * MS, 119 * MS), ScrollDropDecision::Allow);
+    fn only_stale_timestamps_are_filtered() {
+        let limit = 25 * MS;
+        assert_eq!(stale_age(100 * MS, 75 * MS, limit), None);
+        assert_eq!(stale_age(100 * MS, 75 * MS - 1, limit), Some(limit + 1));
+        assert_eq!(stale_age(100 * MS, 0, limit), None);
+        assert_eq!(stale_age(100 * MS, 101 * MS, limit), None);
+        assert_eq!(stale_age(20000 * MS, 100 * MS, limit), None);
+        assert_eq!(stale_age(100 * MS, 1, 0), None);
+        for i in 1..=10000 {
+            let timestamp = i * (MS / 8);
+            assert_eq!(
+                stale_age(timestamp + (i % 2) * 4 * MS, timestamp, limit),
+                None
+            );
+        }
+    }
+
+    unsafe extern "C" {
+        fn CGEventCreateScrollWheelEvent2(
+            source: ffi::CGEventSourceRef,
+            unit: u32,
+            count: u32,
+            dy: i32,
+            dx: i32,
+            z: i32,
+        ) -> CGEventRef;
     }
 
     #[test]
-    fn scroll_drop_gate_drops_stale_events_without_blocking_next_fresh_event() {
-        let mut gate = ScrollDropGate::new();
-        assert_eq!(gate.evaluate(100 * MS, 99 * MS), ScrollDropDecision::Allow);
-        assert_eq!(
-            gate.evaluate(150 * MS, 120 * MS),
-            ScrollDropDecision::DropStale(30 * MS)
-        );
-        assert_eq!(gate.evaluate(151 * MS, 150 * MS), ScrollDropDecision::Allow);
+    fn raw_wheel_preserves_lines_points_fixed_and_metadata() {
+        unsafe {
+            for reverse_scroll in [false, true] {
+                let ev = CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, 2, -1, 0);
+                assert!(!ev.is_null());
+                CGEventSetIntegerValueField(ev, VERTICAL.points, 37);
+                CGEventSetIntegerValueField(ev, HORIZONTAL.points, -12);
+                CGEventSetDoubleValueField(ev, VERTICAL.fixed, 3.75);
+                CGEventSetDoubleValueField(ev, HORIZONTAL.fixed, -1.25);
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, 1234);
+                transform_wheel(
+                    ev,
+                    resolve::ResolvedScroll {
+                        scroll_mode: ScrollMode::Default,
+                        reverse_scroll,
+                        ..Default::default()
+                    },
+                );
+                let sign = if reverse_scroll { -1 } else { 1 };
+                assert_eq!(CGEventGetIntegerValueField(ev, VERTICAL.lines), 2 * sign);
+                assert_eq!(CGEventGetIntegerValueField(ev, HORIZONTAL.lines), -sign);
+                assert_eq!(CGEventGetIntegerValueField(ev, VERTICAL.points), 37 * sign);
+                assert_eq!(
+                    CGEventGetIntegerValueField(ev, HORIZONTAL.points),
+                    -12 * sign
+                );
+                assert_eq!(
+                    CGEventGetDoubleValueField(ev, VERTICAL.fixed),
+                    3.75 * sign as f64
+                );
+                assert_eq!(
+                    CGEventGetDoubleValueField(ev, HORIZONTAL.fixed),
+                    -1.25 * sign as f64
+                );
+                assert_eq!(
+                    CGEventGetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA),
+                    1234
+                );
+                CFRelease(ev);
+            }
+        }
     }
 
     #[test]
-    fn scroll_drop_gate_ignores_zero_future_or_out_of_range_timestamps() {
-        let mut gate = ScrollDropGate::new();
-        assert_eq!(gate.evaluate(100 * MS, 0), ScrollDropDecision::Allow);
-        assert_eq!(
-            gate.evaluate(120 * MS, 130 * MS),
-            ScrollDropDecision::Allow
-        );
-        assert_eq!(
-            gate.evaluate(20_000 * MS, 100 * MS),
-            ScrollDropDecision::Allow
-        );
-    }
-
-    #[test]
-    fn scroll_drop_gate_drops_subframe_bursts_without_advancing_window() {
-        let mut gate = ScrollDropGate::new();
-        assert_eq!(gate.evaluate(100 * MS, 100 * MS), ScrollDropDecision::Allow);
-        assert_eq!(
-            gate.evaluate(103 * MS, 103 * MS),
-            ScrollDropDecision::DropRateLimit(3 * MS)
-        );
-        assert_eq!(
-            gate.evaluate(107 * MS, 107 * MS),
-            ScrollDropDecision::DropRateLimit(7 * MS)
-        );
-        assert_eq!(gate.evaluate(108 * MS, 108 * MS), ScrollDropDecision::Allow);
-        assert_eq!(
-            gate.evaluate(112 * MS, 112 * MS),
-            ScrollDropDecision::DropRateLimit(4 * MS)
-        );
-        assert_eq!(gate.evaluate(116 * MS, 116 * MS), ScrollDropDecision::Allow);
-    }
-
-    #[test]
-    fn scroll_drop_gate_tolerates_125hz_dispatch_and_clock_jitter() {
-        let mut gate = ScrollDropGate::new();
-        assert_eq!(
-            gate.evaluate(101_200_000, 100_000_000),
-            ScrollDropDecision::Allow
-        );
-        assert_eq!(
-            gate.evaluate(108_000_000, 107_850_000),
-            ScrollDropDecision::Allow
-        );
-    }
-
-    #[test]
-    fn scroll_drop_gate_still_drops_queued_back_to_back_bursts() {
-        let mut gate = ScrollDropGate::new();
-        assert_eq!(
-            gate.evaluate(105 * MS, 90 * MS),
-            ScrollDropDecision::Allow
-        );
-        assert_eq!(
-            gate.evaluate(106 * MS, 98 * MS),
-            ScrollDropDecision::DropRateLimit(MS)
-        );
+    fn missing_wheel_units_fall_back_per_axis() {
+        unsafe {
+            for (mode, expected) in [
+                (ScrollMode::Continuous, (-6, 20)),
+                (ScrollMode::Pixel, (-60, 60)),
+                (ScrollMode::Discrete, (-30, 30)),
+            ] {
+                let ev = CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, 0, -2, 0);
+                assert!(!ev.is_null());
+                CGEventSetIntegerValueField(ev, VERTICAL.points, 6);
+                CGEventSetIntegerValueField(ev, HORIZONTAL.points, 0);
+                transform_wheel(
+                    ev,
+                    resolve::ResolvedScroll {
+                        scroll_mode: mode,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    (
+                        CGEventGetIntegerValueField(ev, VERTICAL.points),
+                        CGEventGetIntegerValueField(ev, HORIZONTAL.points)
+                    ),
+                    expected
+                );
+                CFRelease(ev);
+            }
+        }
     }
 
     #[test]
