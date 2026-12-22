@@ -374,6 +374,9 @@ unsafe extern "C" fn mouse_event_tap_callback(
             }
 
             let profiles = resolve::profile_info();
+            if !profiles.enabled {
+                return event;
+            }
             let max_age = profiles.max_scroll_age_ns;
             if max_age != 0
                 && let Some(age) = stale_age(
@@ -395,32 +398,39 @@ unsafe extern "C" fn mouse_event_tap_callback(
             let device_scroll =
                 dev_key.filter(|&device| resolve::device_matches_scroll_profile(device));
             let cursor = app::needs_cursor_window_lookup();
-            let scroll = if debug_enabled || (cursor && device_scroll.is_some()) {
+            let scroll = if cursor && device_scroll.is_some() {
                 let loc = CGEventGetLocation(event);
                 let app_key = app::identity_at_point(loc.x, loc.y).or_else(app::active_identity);
-                log_debug!(
-                    "[mouse] scroll dev={dev_key:?} app={app_key:?} cursor=({:.0},{:.0}) flags=0x{:x}",
-                    loc.x,
-                    loc.y,
-                    CGEventGetFlags(event)
-                );
-                resolve::resolve(dev_key, app_key).scroll()
+                resolve::resolve(device_scroll, app_key).scroll()
             } else if cursor {
                 let loc = CGEventGetLocation(event);
                 app::scroll_at_point_or_active(loc.x, loc.y)
             } else {
                 app::active_scroll_for(device_scroll)
             };
+            let input = debug_enabled.then(|| {
+                (
+                    CGEventGetIntegerValueField(event, VERTICAL.lines),
+                    CGEventGetIntegerValueField(event, HORIZONTAL.lines),
+                )
+            });
             transform_wheel(event, scroll);
-            log_debug!(
-                "[mouse] scroll mode={} lc={} lh={:?} reverse={} output points=({},{})",
-                scroll.scroll_mode.as_str(),
-                scroll.line_count,
-                scroll.line_height,
-                scroll.reverse_scroll,
-                CGEventGetIntegerValueField(event, VERTICAL.points),
-                CGEventGetIntegerValueField(event, HORIZONTAL.points)
-            );
+            if let Some((dy, dx)) = input {
+                let loc = CGEventGetLocation(event);
+                let app_key = app::identity_at_point(loc.x, loc.y).or_else(app::active_identity);
+                log_debug!(
+                    "[mouse] scroll dev={dev_key:?} app={app_key:?} cursor=({:.0},{:.0}) dy={dy} dx={dx} flags=0x{:x} mode={} lc={} lh={:?} reverse={} output points=({},{})",
+                    loc.x,
+                    loc.y,
+                    CGEventGetFlags(event),
+                    scroll.scroll_mode.as_str(),
+                    scroll.line_count,
+                    scroll.line_height,
+                    scroll.reverse_scroll,
+                    CGEventGetIntegerValueField(event, VERTICAL.points),
+                    CGEventGetIntegerValueField(event, HORIZONTAL.points)
+                );
+            }
             event
         } else if event_type == K_CG_EVENT_OTHER_MOUSE_DOWN
             || event_type == K_CG_EVENT_OTHER_MOUSE_UP
@@ -449,6 +459,9 @@ unsafe extern "C" fn mouse_event_tap_callback(
             }
             let epoch = buttons::epoch();
             let profiles = resolve::profile_info();
+            if !profiles.enabled {
+                return event;
+            }
             let dev_key = if profiles.per_device || debug_enabled {
                 device::device_for_sender(id.sender)
             } else {
@@ -640,30 +653,48 @@ pub(crate) fn start() -> thread::JoinHandle<()> {
         .name("mouse-tap".into())
         .spawn(move || unsafe {
             let _ = ffi::pthread_set_qos_class_self_np(ffi::QOS_CLASS_USER_INTERACTIVE, 0);
+            if CONTROLLER.stopped() {
+                return;
+            }
             device::start_plug_monitor();
-            if resolve::profile_info().per_device || crate::logger::enabled(crate::logger::LogLevel::Debug) {
+            if !CONTROLLER.stopped() && (resolve::profile_info().per_device
+                || crate::logger::enabled(crate::logger::LogLevel::Debug))
+            {
                 device::ensure_enumerated();
             }
             let mut waiting_for_permission = false;
-            for attempt in 0..=RETRY_MAX {
-                if CONTROLLER.stopped() { break; }
-                if attempt > 0 && !CONTROLLER.wait_to_retry(RETRY_INTERVAL) { break; }
+            let mut attempts = 0;
+            while !CONTROLLER.stopped() && attempts <= RETRY_MAX {
+                if attempts > 0 && !CONTROLLER.wait_to_retry(RETRY_INTERVAL) {
+                    break;
+                }
+                attempts += 1;
                 if waiting_for_permission && !crate::ffi::has_accessibility_permission() {
                     continue;
                 }
                 let tap = ffi::CGEventTapCreate(
-                    tap_location::SESSION_EVENT_TAP, tap_placement::HEAD_INSERT, tap_options::DEFAULT_TAP,
-                    mask, Some(mouse_event_tap_callback), std::ptr::null_mut(),
+                    tap_location::SESSION_EVENT_TAP,
+                    tap_placement::HEAD_INSERT,
+                    tap_options::DEFAULT_TAP,
+                    mask,
+                    Some(mouse_event_tap_callback),
+                    std::ptr::null_mut(),
                 );
                 waiting_for_permission = tap.is_null();
                 if waiting_for_permission {
                     log_info!("[mouse] cannot create event tap. Check Accessibility permission. Retrying in {RETRY_INTERVAL:?}.");
                     continue;
                 }
+                let started = std::time::Instant::now();
                 run_tap(tap);
                 ffi::CFMachPortInvalidate(tap);
                 CFRelease(tap);
                 buttons::release_all();
+                // A stable session restores the retry budget for the next
+                // outage. Always back off after an unexpected return.
+                if started.elapsed() >= RETRY_INTERVAL {
+                    attempts = 1;
+                }
             }
             if !CONTROLLER.stopped() {
                 log_info!("[mouse] retry limit reached. Check Accessibility permission and re-enable mouse control.");
