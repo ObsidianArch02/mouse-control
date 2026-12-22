@@ -83,6 +83,8 @@ The configuration file follows XDG precedence:
 
 `launchd` does not load interactive shell profiles. When `XDG_CONFIG_HOME` is not exported to `launchd`, the service reads `~/.config/mouse-control/config.toml`.
 
+A first launch with a missing configuration creates a reversed `line` profile with three lines per notch. Buttons `3` and `4` send Ctrl+Left and Ctrl+Right respectively. The bundled [example](config.toml) uses `pixel` mode, four lines and the opposite button assignments. The example below adds per-app overrides.
+
 ```toml
 [logging]
 level = "info"
@@ -93,6 +95,8 @@ locale = "auto"
 
 [mouse]
 enabled = true
+modifier_delay_ms = 0
+max_scroll_age_ms = 25
 
 [[mouse.profiles]]
 reverse_scroll = true
@@ -118,7 +122,7 @@ line_count = 2
 line_height = 24
 ```
 
-Scroll modes:
+### Scroll modes
 
 - `pixel`: emits `kCGScrollEventUnitPixel` (`line_count * line_height`, default `line_height = 20`).
 - `discrete`: emits `kCGScrollEventUnitLine` (`line_count` ticks, ignoring inherited `line_height`).
@@ -126,7 +130,24 @@ Scroll modes:
 - `line`: legacy mode (`kCGScrollEventUnitPixel` when `line_height` is set, `kCGScrollEventUnitLine` when absent).
 - `default`: passes raw wheel deltas through with optional reversal.
 
-Profile merge precedence uses specificity first (global, then device only or app only, then device plus app) and file order within the same tier.
+Existing continuous input passes through untouched. Each fresh discrete event is processed independently, including rapid reversals and consecutive events from different devices. Raw mode preserves the line, point and fixed-point values on both axes, apart from the optional sign change.
+
+### Timing and profile selection
+
+- `mouse.max_scroll_age_ms` sets the age limit for queued discrete input. It defaults to 25 ms and accepts 0 through 9999. Use 0 to disable age filtering. Missing or implausible timestamps are ignored.
+- `mouse.modifier_delay_ms` sets the wait between pressing new modifiers and sending the main key. The default is 0 ms. If an application misses a shortcut, try the previous 50 ms delay. The allowed range is 0 through 100.
+- Profiles apply in order of specificity. Global rules come first, then device-only or app-only rules, then rules matching both. Within a tier, later entries override earlier ones field by field. Button mappings merge per button.
+- Both wheel and button rules use the window under the pointer when available, with the active app as a fallback. Window snapshots refresh in the background during use. This selects a mapping. macOS still delivers shortcuts according to keyboard focus.
+- Held buttons are tracked by sender and button number. A release uses the original press even after a mapping changes. The worker reserves capacity for releases within its 128 queued transitions. When full, new clicks pass through with their native behavior.
+- Only side buttons `3` and `4` can be mapped. The legacy `pointer.disable_acceleration` setting is accepted for compatibility and has no effect on system acceleration.
+
+### Validation and reload
+
+Check a file without starting the menu bar app using `mouse-control status --config ./config.toml`. Invalid files produce a diagnostic and exit code 1. A missing file is reported separately and left untouched by `status`.
+
+Back up custom configurations before migrating. Unknown fields, unsupported button numbers, empty files and invalid values are rejected. At startup an unreadable or invalid configuration leaves interception disabled. A failed reload keeps the last working rules, language and log destination. To enable interception by reloading while disabled, include `enabled = true` in `[mouse]`. An explicit file log destination must be writable on reload.
+
+The menu toggle validates the disk copy, saves `mouse.enabled` by atomic replacement and adopts its mouse settings. On the first change it attempts to preserve the previous version as `.config.toml.mouse-control.bak` beside the resolved target. Existing backups are never replaced. When saving fails, disabling still takes effect for the current session. Enabling requires a successful save.
 
 ## CLI, Signals, and Menu
 
@@ -147,11 +168,18 @@ Runtime signals and menu actions:
 
 ## Build from Source
 
+Run the checks on macOS without opening the menu bar app or posting keyboard or mouse input.
+
 ```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo test --locked --release
 cargo build --release --locked
-./target/release/mouse-control run
+./target/release/mouse-control status --config ./config.toml
 ```
+
+Launch the menu bar app separately with `./target/release/mouse-control run`. Real device hot-plugging and app-specific shortcuts require testing on a desktop with Accessibility permission.
 
 ## License
 
