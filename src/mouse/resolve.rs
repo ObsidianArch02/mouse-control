@@ -1,11 +1,12 @@
 use crate::app::AppIdentity;
-use crate::config::{Config, MouseProfile, CONFIG};
+use crate::config::{CONFIG, Config, MouseProfile};
 use crate::mouse::buttons::{self, PressedKey};
 use crate::mouse::device::DeviceKey;
 use crate::mouse::scrolling::ScrollMode;
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResolvedScroll {
@@ -67,29 +68,81 @@ impl Default for ResolvedMouse {
 }
 
 type ResolveCacheKey = (Option<DeviceKey>, Option<AppIdentity>);
+const CACHE_LIMIT: usize = 256;
 
-static CACHE: std::sync::LazyLock<
-    Mutex<std::collections::HashMap<ResolveCacheKey, Arc<ResolvedMouse>>>,
-> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+#[derive(Default)]
+struct ResolveCache {
+    entries: HashMap<ResolveCacheKey, Arc<ResolvedMouse>>,
+    order: VecDeque<ResolveCacheKey>,
+}
 
-const FLAG_COMPUTED: u8 = 1 << 0;
-const FLAG_APP_SCROLL: u8 = 1 << 1;
-const FLAG_HAS_DEVICE: u8 = 1 << 2;
-const FLAG_DEVICE_SCROLL: u8 = 1 << 3;
+impl ResolveCache {
+    fn insert(&mut self, key: ResolveCacheKey, value: Arc<ResolvedMouse>) -> Arc<ResolvedMouse> {
+        if let Some(hit) = self.entries.get(&key) {
+            return Arc::clone(hit);
+        }
+        if self.entries.len() == CACHE_LIMIT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, Arc::clone(&value));
+        value
+    }
+}
 
-static APP_PROFILE_FLAGS: AtomicU8 = AtomicU8::new(0);
+static CACHE: LazyLock<Mutex<ResolveCache>> = LazyLock::new(|| Mutex::new(ResolveCache::default()));
 static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-static MAX_SCROLL_AGE: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(||
-    AtomicU64::new(CONFIG.read().unwrap().mouse.max_scroll_age_ms as u64 * 1_000_000)
-);
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ProfileInfo {
+    pub enabled: bool,
+    pub per_app: bool,
+    pub per_device: bool,
+    pub device_scroll: bool,
+    pub max_scroll_age_ns: u64,
+}
 
-pub(crate) fn max_scroll_age_ns() -> u64 {
-    MAX_SCROLL_AGE.load(Ordering::Relaxed)
+impl ProfileInfo {
+    fn from_config(cfg: &Config) -> Self {
+        let mut info = Self {
+            enabled: cfg.mouse.enabled,
+            max_scroll_age_ns: u64::from(cfg.mouse.max_scroll_age_ms) * 1_000_000,
+            ..Self::default()
+        };
+        for p in &cfg.mouse.profiles {
+            info.per_app |= has_app_filter(p) && affects_window(p);
+            if has_device_filter(p) {
+                info.per_device = true;
+                info.device_scroll |= affects_scroll(p);
+            }
+        }
+        info
+    }
+}
+
+thread_local! {
+    static PROFILES: Cell<Option<(u64,ProfileInfo)>> = const { Cell::new(None) };
+    static LAST_DEVICE: Cell<Option<(u64,DeviceKey,bool)>> = const { Cell::new(None) };
 }
 
 pub(crate) fn config_generation() -> u64 {
     CONFIG_GENERATION.load(Ordering::Acquire)
+}
+
+pub(crate) fn profile_info() -> ProfileInfo {
+    let generation = config_generation();
+    PROFILES.with(|cell| {
+        if let Some((cached, info)) = cell.get()
+            && cached == generation
+        {
+            return info;
+        }
+        let info = ProfileInfo::from_config(&CONFIG.read().unwrap());
+        cell.set(Some((generation, info)));
+        info
+    })
 }
 
 pub(crate) fn resolve_scroll_for_app(app: Option<&AppIdentity>) -> ResolvedScroll {
@@ -98,13 +151,15 @@ pub(crate) fn resolve_scroll_for_app(app: Option<&AppIdentity>) -> ResolvedScrol
 }
 
 pub(crate) fn invalidate_cache() {
-    MAX_SCROLL_AGE.store(CONFIG.read().unwrap().mouse.max_scroll_age_ms as u64 * 1_000_000, Ordering::Release);
-    APP_PROFILE_FLAGS.store(0, Ordering::Release);
-    CONFIG_GENERATION.fetch_add(1, Ordering::Release);
-    if let Ok(mut c) = CACHE.lock() {
-        c.clear();
-    }
+    // Publish the generation under the same lock that guards insertion.
+    // Free the old map without making the event tap wait for string drops.
+    let previous = {
+        let mut cache = CACHE.lock().unwrap();
+        CONFIG_GENERATION.fetch_add(1, Ordering::Release);
+        std::mem::take(&mut *cache)
+    };
     crate::app::refresh_scroll_cache();
+    drop(previous);
 }
 
 fn has_device_filter(profile: &MouseProfile) -> bool {
@@ -122,57 +177,33 @@ fn affects_scroll(profile: &MouseProfile) -> bool {
         || profile.line_height.is_some()
 }
 
-fn app_profile_flags() -> u8 {
-    let flags = APP_PROFILE_FLAGS.load(Ordering::Acquire);
-    if flags & FLAG_COMPUTED != 0 {
-        return flags;
-    }
-    let cfg = CONFIG.read().unwrap();
-    let mut computed = FLAG_COMPUTED;
-    for p in &cfg.mouse.profiles {
-        let scroll = affects_scroll(p);
-        if has_device_filter(p) {
-            computed |= FLAG_HAS_DEVICE;
-            if scroll {
-                computed |= FLAG_DEVICE_SCROLL;
-            }
-        }
-        if scroll && has_app_filter(p) {
-            computed |= FLAG_APP_SCROLL;
-        }
-    }
-    APP_PROFILE_FLAGS.store(computed, Ordering::Release);
-    computed
+fn affects_window(profile: &MouseProfile) -> bool {
+    affects_scroll(profile)
+        || profile
+            .button_map
+            .as_ref()
+            .is_some_and(|map| !map.is_empty())
 }
 
-pub(crate) fn has_per_app_scroll_profiles() -> bool {
-    app_profile_flags() & FLAG_APP_SCROLL != 0
-}
-
-fn any_matches_per_app_scroll_profile_in<'a>(
+fn any_matches_per_app_profile_in<'a>(
     cfg: &Config,
     mut apps: impl Iterator<Item = &'a AppIdentity>,
 ) -> bool {
-    apps.any(|app| {
-        cfg.mouse
-            .profiles
-            .iter()
-            .any(|p| has_app_filter(p) && affects_scroll(p) && app_matches(p, Some(app)))
-    })
+    cfg.mouse.enabled
+        && apps.any(|app| {
+            cfg.mouse
+                .profiles
+                .iter()
+                .any(|p| has_app_filter(p) && affects_window(p) && app_matches(p, Some(app)))
+        })
 }
 
-pub(crate) fn any_matches_per_app_scroll_profile<'a>(
-    apps: impl Iterator<Item = &'a AppIdentity>,
-) -> bool {
-    if !has_per_app_scroll_profiles() {
+pub(crate) fn any_matches_per_app_profile<'a>(apps: impl Iterator<Item = &'a AppIdentity>) -> bool {
+    let info = profile_info();
+    if !info.enabled || !info.per_app {
         return false;
     }
-    let cfg = CONFIG.read().unwrap();
-    any_matches_per_app_scroll_profile_in(&cfg, apps)
-}
-
-pub(crate) fn has_per_device_scroll_profiles() -> bool {
-    app_profile_flags() & FLAG_DEVICE_SCROLL != 0
+    any_matches_per_app_profile_in(&CONFIG.read().unwrap(), apps)
 }
 
 fn device_matches_scroll_profile_in(cfg: &Config, device: DeviceKey) -> bool {
@@ -183,20 +214,22 @@ fn device_matches_scroll_profile_in(cfg: &Config, device: DeviceKey) -> bool {
 }
 
 pub(crate) fn device_matches_scroll_profile(device: DeviceKey) -> bool {
-    if !has_per_device_scroll_profiles() {
-        return false;
-    }
-    let cfg = CONFIG.read().unwrap();
-    device_matches_scroll_profile_in(&cfg, device)
-}
-
-pub(crate) fn has_per_device_profiles() -> bool {
-    app_profile_flags() & FLAG_HAS_DEVICE != 0
+    let generation = config_generation();
+    LAST_DEVICE.with(|cell| {
+        if let Some((cached, key, matched)) = cell.get()
+            && cached == generation
+            && device == key
+        {
+            return matched;
+        }
+        let matched = device_matches_scroll_profile_in(&CONFIG.read().unwrap(), device);
+        cell.set(Some((generation, device, matched)));
+        matched
+    })
 }
 
 fn device_matches(profile: &MouseProfile, device: Option<DeviceKey>) -> bool {
     let Some((vid, pid)) = device else {
-
         return profile.device.vendor_id.is_none() && profile.device.product_id.is_none();
     };
     let vid_ok = profile.device.vendor_id.map(|v| v == vid).unwrap_or(true);
@@ -211,7 +244,6 @@ fn app_matches(profile: &MouseProfile, app: Option<&AppIdentity>) -> bool {
     }
 
     let Some(active) = app else {
-
         return false;
     };
 
@@ -246,22 +278,24 @@ fn profile_specificity(profile: &MouseProfile) -> u8 {
 
 pub(crate) fn resolve(device: Option<DeviceKey>, app: Option<AppIdentity>) -> Arc<ResolvedMouse> {
     let key = (device, app);
-
-    if let Ok(c) = CACHE.lock()
-        && let Some(r) = c.get(&key)
-    {
-        return Arc::clone(r);
+    loop {
+        let generation = {
+            let cache = CACHE.lock().unwrap();
+            if let Some(hit) = cache.entries.get(&key) {
+                return Arc::clone(hit);
+            }
+            config_generation()
+        };
+        let resolved = {
+            let cfg = CONFIG.read().unwrap();
+            Arc::new(resolve_from(&cfg, key.0, key.1.as_ref()))
+        };
+        let mut cache = CACHE.lock().unwrap();
+        if config_generation() == generation {
+            return cache.insert(key, resolved);
+        }
+        // A reload completed while the lock was released for rule evaluation.
     }
-
-    let r = {
-        let cfg = CONFIG.read().unwrap();
-        Arc::new(resolve_from(&cfg, key.0, key.1.as_ref()))
-    };
-
-    if let Ok(mut c) = CACHE.lock() {
-        c.insert(key, Arc::clone(&r));
-    }
-    r
 }
 
 pub(crate) fn supports_button(button: u32) -> bool {
@@ -305,7 +339,10 @@ fn resolve_from(
     device: Option<DeviceKey>,
     app: Option<&AppIdentity>,
 ) -> ResolvedMouse {
-    let mut r = ResolvedMouse { modifier_delay_ms: cfg.mouse.modifier_delay_ms, ..Default::default() };
+    let mut r = ResolvedMouse {
+        modifier_delay_ms: cfg.mouse.modifier_delay_ms,
+        ..Default::default()
+    };
     let mut scroll = r.scroll();
 
     for specificity in 0..=2u8 {
@@ -850,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn any_matches_per_app_scroll_profile_tracks_running_apps() {
+    fn any_matches_per_app_profile_tracks_running_apps() {
         let mut cfg = Config::default();
         cfg.mouse.profiles.clear();
         cfg.mouse.profiles.push(MouseProfile {
@@ -871,11 +908,11 @@ mod tests {
             localized_name: Some("iPhone Mirroring".into()),
         };
 
-        assert!(!any_matches_per_app_scroll_profile_in(
+        assert!(!any_matches_per_app_profile_in(
             &cfg,
             std::iter::once(&safari)
         ));
-        assert!(any_matches_per_app_scroll_profile_in(
+        assert!(any_matches_per_app_profile_in(
             &cfg,
             [&safari, &continuity].into_iter()
         ));
@@ -921,5 +958,41 @@ mod tests {
             resolve_scroll_from(&cfg, None, Some(&safari)),
             resolve_from(&cfg, Some((0x1532, 0x0084)), Some(&safari)).scroll()
         );
+    }
+
+    #[test]
+    fn bounded_cache_evicts_oldest_entries_even_with_duplicate_inserts() {
+        let mut cache = ResolveCache::default();
+        for i in 0..CACHE_LIMIT * 3 {
+            let key = (Some((i as u32, 2)), None);
+            let original = cache.insert(key.clone(), Arc::default());
+            let duplicate = cache.insert(key, Arc::default());
+            assert!(Arc::ptr_eq(&original, &duplicate));
+            assert!(cache.entries.len() <= CACHE_LIMIT);
+            assert_eq!(cache.entries.len(), cache.order.len());
+        }
+        assert!(!cache.entries.contains_key(&(Some((0, 2)), None)));
+        assert_eq!(cache.entries.len(), CACHE_LIMIT);
+    }
+
+    #[test]
+    fn button_only_profiles_need_windows_only_while_enabled() {
+        let mut cfg = Config::default();
+        cfg.mouse.profiles[0] = MouseProfile {
+            app_name: Some("Safari".to_string()),
+            button_map: Some(BTreeMap::from([("3".into(), "cmd+left".into())])),
+            ..Default::default()
+        };
+        assert!(ProfileInfo::from_config(&cfg).per_app);
+        let safari = safari_identity();
+        assert!(any_matches_per_app_profile_in(
+            &cfg,
+            std::iter::once(&safari)
+        ));
+        cfg.mouse.enabled = false;
+        assert!(!any_matches_per_app_profile_in(
+            &cfg,
+            std::iter::once(&safari)
+        ));
     }
 }

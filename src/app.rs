@@ -1,20 +1,26 @@
 use crate::ffi::{
-    class_addMethod, make_nsstring, nsstring_to_rust, objc_allocateClassPair,
-    objc_registerClassPair, CFRelease,
+    CFRelease, class_addMethod, make_nsstring, nsstring_to_rust, objc_allocateClassPair,
+    objc_registerClassPair,
 };
 use crate::mouse::ffi::{
-    kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID, CFArrayGetCount,
-    CFArrayGetValueAtIndex, CFDictionaryGetValue, CFNumberGetValue, CGRectFFI,
+    CFArrayGetCount, CFArrayGetValueAtIndex, CFDictionaryGetValue, CFNumberGetValue, CGRectFFI,
     CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, K_CF_NUMBER_FLOAT64_TYPE,
     K_CF_NUMBER_INT_TYPE, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-    K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
+    K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
+    kCGWindowOwnerPID,
+};
+use crate::mouse::{
+    device::DeviceKey,
+    resolve::{self, ResolvedScroll},
 };
 use crate::{log_debug, log_info};
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{class, msg_send, sel};
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::ffi::{c_void, CString};
+use std::ffi::{CString, c_void};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -47,10 +53,58 @@ struct WindowRect {
     scroll: crate::mouse::resolve::ResolvedScroll,
 }
 
+const SNAPSHOT_REFRESH: Duration = Duration::from_millis(125);
+
 struct WindowSnapshot {
     windows: Vec<WindowRect>,
     epoch: u64,
     config_gen: u64,
+    refresh_due: Instant,
+    last_hit: Option<(f64, f64, Option<usize>)>,
+}
+
+impl WindowSnapshot {
+    fn new(windows: Vec<WindowRect>, epoch: u64, config_gen: u64) -> Self {
+        Self {
+            windows,
+            epoch,
+            config_gen,
+            refresh_due: Instant::now() + SNAPSHOT_REFRESH,
+            last_hit: None,
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        epoch: u64,
+        config_gen: u64,
+        x: f64,
+        y: f64,
+        now: Instant,
+    ) -> (Option<&WindowRect>, bool) {
+        if self.epoch != epoch || self.config_gen != config_gen {
+            return (None, true);
+        }
+        // Refresh only during use. Keep serving the current snapshot until
+        // the background worker can observe a move or z-order change.
+        let refresh = now >= self.refresh_due;
+        if refresh {
+            self.refresh_due = now + SNAPSHOT_REFRESH;
+        }
+        let hit = if let Some((px, py, index)) = self.last_hit
+            && (px, py) == (x, y)
+        {
+            index
+        } else {
+            let index = self
+                .windows
+                .iter()
+                .position(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
+            self.last_hit = Some((x, y, index));
+            index
+        };
+        (hit.map(|i| &self.windows[i]), refresh)
+    }
 }
 
 struct SnapSignalState {
@@ -103,24 +157,27 @@ impl SnapSignalState {
     }
 }
 
-static ACTIVE_APP: Mutex<Option<AppIdentity>> = Mutex::new(None);
-static ACTIVE_SCROLL: std::sync::LazyLock<Mutex<crate::mouse::resolve::ResolvedScroll>> =
-    std::sync::LazyLock::new(|| {
-        let app = ACTIVE_APP.lock().unwrap().clone();
-        Mutex::new(crate::mouse::resolve::resolve_scroll_for_app(app.as_ref()))
-    });
-static PID_MAP: std::sync::LazyLock<Mutex<HashMap<i32, CachedApp>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+struct Active {
+    identity: Option<AppIdentity>,
+    scroll: ResolvedScroll,
+}
+
+static ACTIVE: LazyLock<Mutex<Active>> = LazyLock::new(|| {
+    Mutex::new(Active {
+        identity: None,
+        scroll: resolve::resolve_scroll_for_app(None),
+    })
+});
+static ACTIVE_REVISION: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static LAST_SCROLL: Cell<Option<(u64,Option<DeviceKey>,ResolvedScroll)>> = const { Cell::new(None) };
+}
+static PID_MAP: LazyLock<Mutex<HashMap<i32, CachedApp>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static APP_EPOCH: AtomicU64 = AtomicU64::new(1);
 static NEED_WINDOW_SNAPSHOT: AtomicBool = AtomicBool::new(false);
-static WINDOW_SNAPSHOT: std::sync::LazyLock<Mutex<WindowSnapshot>> =
-    std::sync::LazyLock::new(|| {
-        Mutex::new(WindowSnapshot {
-            windows: Vec::new(),
-            epoch: 0,
-            config_gen: 0,
-        })
-    });
+static WINDOW_SNAPSHOT: LazyLock<Mutex<WindowSnapshot>> =
+    LazyLock::new(|| Mutex::new(WindowSnapshot::new(Vec::new(), 0, 0)));
 static SNAP_SIGNAL: Mutex<SnapSignalState> = Mutex::new(SnapSignalState::new());
 static SNAP_CV: Condvar = Condvar::new();
 static SNAP_WORKER: OnceLock<()> = OnceLock::new();
@@ -132,37 +189,58 @@ pub(crate) fn needs_cursor_window_lookup() -> bool {
 fn update_need_window_snapshot() -> bool {
     let needed = {
         let map = PID_MAP.lock().unwrap();
-        crate::mouse::resolve::any_matches_per_app_scroll_profile(
-            map.values().map(|c| &c.identity),
-        )
+        resolve::any_matches_per_app_profile(map.values().map(|c| &c.identity))
     };
-    NEED_WINDOW_SNAPSHOT.store(needed, Ordering::Release);
+    let previous = NEED_WINDOW_SNAPSHOT.swap(needed, Ordering::AcqRel);
+    if previous && !needed {
+        *SNAP_SIGNAL.lock().unwrap() = SnapSignalState::new();
+        SNAP_CV.notify_one();
+        *WINDOW_SNAPSHOT.lock().unwrap() = WindowSnapshot::new(Vec::new(), 0, 0);
+    }
     needed
 }
 
 pub(crate) fn active_identity() -> Option<AppIdentity> {
-    ACTIVE_APP.lock().unwrap().clone()
+    ACTIVE.lock().unwrap().identity.clone()
 }
 
-pub(crate) fn active_scroll() -> crate::mouse::resolve::ResolvedScroll {
-    *ACTIVE_SCROLL.lock().unwrap()
+pub(crate) fn active_scroll_for(device: Option<DeviceKey>) -> ResolvedScroll {
+    let revision = ACTIVE_REVISION.load(Ordering::Acquire);
+    LAST_SCROLL.with(|cell| {
+        if let Some((version, key, scroll)) = cell.get()
+            && (version, key) == (revision, device)
+        {
+            return scroll;
+        }
+        let scroll = match device {
+            Some(_) => resolve::resolve(device, active_identity()).scroll(),
+            None => ACTIVE.lock().unwrap().scroll,
+        };
+        cell.set(Some((revision, device, scroll)));
+        scroll
+    })
 }
 
 pub(crate) fn refresh_scroll_cache() {
-    let active = ACTIVE_APP.lock().unwrap().clone();
-    *ACTIVE_SCROLL.lock().unwrap() = crate::mouse::resolve::resolve_scroll_for_app(active.as_ref());
-    if update_need_window_snapshot() && SNAP_WORKER.get().is_some() {
+    {
+        let mut active = ACTIVE.lock().unwrap();
+        active.scroll = resolve::resolve_scroll_for_app(active.identity.as_ref());
+        ACTIVE_REVISION.fetch_add(1, Ordering::Release);
+    }
+    if update_need_window_snapshot() {
         request_snapshot_refresh();
     }
 }
 
 fn set_active(identity: AppIdentity) -> bool {
-    let resolved = crate::mouse::resolve::resolve_scroll_for_app(Some(&identity));
-    *ACTIVE_SCROLL.lock().unwrap() = resolved;
-    let mut guard = ACTIVE_APP.lock().unwrap();
-    let changed = guard.as_ref() != Some(&identity);
-    *guard = Some(identity);
-    changed
+    let mut active = ACTIVE.lock().unwrap();
+    if active.identity.as_ref() == Some(&identity) {
+        return false;
+    }
+    active.scroll = resolve::resolve_scroll_for_app(Some(&identity));
+    active.identity = Some(identity);
+    ACTIVE_REVISION.fetch_add(1, Ordering::Release);
+    true
 }
 
 unsafe fn optional_nsstring_to_rust(ns: *mut AnyObject) -> Option<String> {
@@ -170,11 +248,7 @@ unsafe fn optional_nsstring_to_rust(ns: *mut AnyObject) -> Option<String> {
         return None;
     }
     let s = unsafe { nsstring_to_rust(ns) };
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 unsafe fn frontmost_application() -> *mut AnyObject {
@@ -240,7 +314,6 @@ fn should_include_window(
     height: f64,
     app: Option<&CachedApp>,
 ) -> bool {
-
     if !(0..MAX_WINDOW_LAYER).contains(&layer) {
         return false;
     }
@@ -264,41 +337,6 @@ fn should_include_window(
         return false;
     }
     true
-}
-
-fn lookup_window_identity(
-    snap: &WindowSnapshot,
-    current_epoch: u64,
-    x: f64,
-    y: f64,
-) -> (Option<AppIdentity>, bool) {
-    if snap.epoch != current_epoch {
-        return (None, true);
-    }
-    let hit = snap
-        .windows
-        .iter()
-        .find(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1)
-        .map(|r| r.identity.clone());
-    (hit, false)
-}
-
-fn lookup_window_scroll(
-    snap: &WindowSnapshot,
-    current_epoch: u64,
-    current_cfg_gen: u64,
-    x: f64,
-    y: f64,
-) -> (Option<crate::mouse::resolve::ResolvedScroll>, bool) {
-    if snap.epoch != current_epoch || snap.config_gen != current_cfg_gen {
-        return (None, true);
-    }
-    let hit = snap
-        .windows
-        .iter()
-        .find(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1)
-        .map(|r| r.scroll);
-    (hit, false)
 }
 
 unsafe fn lookup_or_query_pid(pid: i32) -> Option<CachedApp> {
@@ -401,42 +439,43 @@ fn ensure_snap_worker() {
     SNAP_WORKER.get_or_init(|| {
         std::thread::Builder::new()
             .name("window-snap".into())
-            .spawn(|| loop {
-                let mut signal = SNAP_SIGNAL.lock().unwrap();
+            .spawn(|| {
                 loop {
-                    match signal.poll_action(Instant::now()) {
-                        SnapWaitAction::RunNow => break,
-                        SnapWaitAction::WaitFor(dur) => {
-                            let (s, _) = SNAP_CV.wait_timeout(signal, dur).unwrap();
-                            signal = s;
-                        }
-                        SnapWaitAction::WaitForever => {
-                            signal = SNAP_CV.wait(signal).unwrap();
+                    let mut signal = SNAP_SIGNAL.lock().unwrap();
+                    loop {
+                        match signal.poll_action(Instant::now()) {
+                            SnapWaitAction::RunNow => break,
+                            SnapWaitAction::WaitFor(dur) => {
+                                let (s, _) = SNAP_CV.wait_timeout(signal, dur).unwrap();
+                                signal = s;
+                            }
+                            SnapWaitAction::WaitForever => {
+                                signal = SNAP_CV.wait(signal).unwrap();
+                            }
                         }
                     }
-                }
-                drop(signal);
+                    drop(signal);
 
-                loop {
-                    if !NEED_WINDOW_SNAPSHOT.load(Ordering::Acquire) {
-                        break;
+                    if !needs_cursor_window_lookup() {
+                        continue;
                     }
-                    let target_epoch = APP_EPOCH.load(Ordering::Acquire);
-                    let target_cfg_gen = crate::mouse::resolve::config_generation();
+                    let epoch = APP_EPOCH.load(Ordering::Acquire);
+                    let generation = resolve::config_generation();
                     let windows = autoreleasepool(|_| unsafe { capture_window_rects() });
-                    let previous;
+                    let mut snap = WINDOW_SNAPSHOT.lock().unwrap();
+                    if !needs_cursor_window_lookup()
+                        || APP_EPOCH.load(Ordering::Acquire) != epoch
+                        || resolve::config_generation() != generation
                     {
-                        let mut snap = WINDOW_SNAPSHOT.lock().unwrap();
-                        previous = std::mem::replace(&mut snap.windows, windows);
-                        snap.epoch = target_epoch;
-                        snap.config_gen = target_cfg_gen;
+                        // The newer activation/reload has already requested a refresh.
+                        continue;
                     }
-                    drop(previous);
-                    if APP_EPOCH.load(Ordering::Acquire) == target_epoch
-                        && crate::mouse::resolve::config_generation() == target_cfg_gen
-                    {
-                        break;
-                    }
+                    let old = std::mem::replace(
+                        &mut *snap,
+                        WindowSnapshot::new(windows, epoch, generation),
+                    );
+                    drop(snap);
+                    drop(old);
                 }
             })
             .expect("failed to spawn window-snap worker thread");
@@ -464,35 +503,33 @@ fn request_post_switch_snapshot() {
     SNAP_CV.notify_one();
 }
 
-pub(crate) fn identity_at_point(x: f64, y: f64) -> Option<AppIdentity> {
-    if !NEED_WINDOW_SNAPSHOT.load(Ordering::Acquire) {
+fn window_at_point<T>(x: f64, y: f64, select: impl FnOnce(&WindowRect) -> T) -> Option<T> {
+    if !needs_cursor_window_lookup() {
         return None;
     }
-    let current_epoch = APP_EPOCH.load(Ordering::Acquire);
-    let (hit, needs_refresh) = {
-        let snap = WINDOW_SNAPSHOT.lock().unwrap();
-        lookup_window_identity(&snap, current_epoch, x, y)
+    let (hit, refresh) = {
+        let mut snap = WINDOW_SNAPSHOT.lock().unwrap();
+        let (window, refresh) = snap.lookup(
+            APP_EPOCH.load(Ordering::Acquire),
+            resolve::config_generation(),
+            x,
+            y,
+            Instant::now(),
+        );
+        (window.map(select), refresh)
     };
-    if needs_refresh {
+    if refresh {
         request_snapshot_refresh();
     }
     hit
 }
 
-pub(crate) fn scroll_at_point_or_active(x: f64, y: f64) -> crate::mouse::resolve::ResolvedScroll {
-    if !NEED_WINDOW_SNAPSHOT.load(Ordering::Acquire) {
-        return active_scroll();
-    }
-    let current_epoch = APP_EPOCH.load(Ordering::Acquire);
-    let current_cfg_gen = crate::mouse::resolve::config_generation();
-    let (hit, needs_refresh) = {
-        let snap = WINDOW_SNAPSHOT.lock().unwrap();
-        lookup_window_scroll(&snap, current_epoch, current_cfg_gen, x, y)
-    };
-    if needs_refresh {
-        request_snapshot_refresh();
-    }
-    hit.unwrap_or_else(active_scroll)
+pub(crate) fn identity_at_point(x: f64, y: f64) -> Option<AppIdentity> {
+    window_at_point(x, y, |window| window.identity.clone())
+}
+
+pub(crate) fn scroll_at_point_or_active(x: f64, y: f64) -> ResolvedScroll {
+    window_at_point(x, y, |window| window.scroll).unwrap_or_else(|| active_scroll_for(None))
 }
 
 unsafe fn seed_pid_map() {
@@ -529,7 +566,11 @@ unsafe fn read_dict_int(dict: *const c_void, key: *const c_void) -> Option<i32> 
             return None;
         }
         let mut out: i32 = 0;
-        if CFNumberGetValue(value, K_CF_NUMBER_INT_TYPE, &mut out as *mut i32 as *mut c_void) {
+        if CFNumberGetValue(
+            value,
+            K_CF_NUMBER_INT_TYPE,
+            &mut out as *mut i32 as *mut c_void,
+        ) {
             Some(out)
         } else {
             None
@@ -573,7 +614,6 @@ fn observer_target() -> &'static Mutex<Option<*mut AnyObject>> {
 }
 
 extern "C" fn handle_app_activation(_self: *mut c_void, _cmd: Sel, notification: *mut c_void) {
-
     let (cached, pid) = unsafe {
         let app = app_from_notification(notification);
         if app.is_null() {
@@ -593,10 +633,11 @@ extern "C" fn handle_app_activation(_self: *mut c_void, _cmd: Sel, notification:
     if pid > 0 {
         PID_MAP.lock().unwrap().insert(pid, cached);
     }
+    let changed = set_active(identity);
     update_need_window_snapshot();
     APP_EPOCH.fetch_add(1, Ordering::Release);
     request_post_switch_snapshot();
-    if !set_active(identity) {
+    if !changed {
         return;
     }
     log_debug!("[app] frontmost app changed: {:?}", active_identity());
@@ -795,8 +836,8 @@ mod tests {
             line_count: 3,
             ..Default::default()
         };
-        let snap = WindowSnapshot {
-            windows: vec![
+        let mut snap = WindowSnapshot::new(
+            vec![
                 WindowRect {
                     x0: 100.0,
                     y0: 100.0,
@@ -814,35 +855,40 @@ mod tests {
                     scroll: back_scroll,
                 },
             ],
-            epoch: 3,
-            config_gen: 7,
-        };
-
-        assert_eq!(lookup_window_identity(&snap, 4, 200.0, 200.0), (None, true));
-        assert_eq!(
-            lookup_window_identity(&snap, 3, 200.0, 200.0),
-            (Some(front), false)
+            3,
+            7,
         );
-        assert_eq!(
-            lookup_window_identity(&snap, 3, 50.0, 50.0),
-            (Some(back), false)
-        );
-        assert_eq!(
-            lookup_window_identity(&snap, 3, 1200.0, 1200.0),
+        let now = snap.refresh_due - SNAPSHOT_REFRESH;
+        assert!(matches!(snap.lookup(4, 7, 200., 200., now), (None, true)));
+        assert!(matches!(snap.lookup(3, 8, 200., 200., now), (None, true)));
+        for (pos, identity, scroll) in [
+            (200., &front, front_scroll),
+            (200., &front, front_scroll),
+            (50., &back, back_scroll),
+        ] {
+            let (hit, refresh) = snap.lookup(3, 7, pos, pos, now);
+            let hit = hit.unwrap();
+            assert!(!refresh);
+            assert_eq!(&hit.identity, identity);
+            assert_eq!(hit.scroll, scroll);
+        }
+        assert!(matches!(
+            snap.lookup(3, 7, 1200., 1200., now),
             (None, false)
-        );
-
+        ));
+        let due = now + SNAPSHOT_REFRESH;
+        assert!(matches!(
+            snap.lookup(3, 7, 200., 200., due),
+            (Some(_), true)
+        ));
+        assert!(matches!(
+            snap.lookup(3, 7, 200., 200., due),
+            (Some(_), false)
+        ));
+        let mut moved = WindowSnapshot::new(vec![snap.windows[1].clone()], 3, 7);
         assert_eq!(
-            lookup_window_scroll(&snap, 3, 8, 200.0, 200.0),
-            (None, true)
-        );
-        assert_eq!(
-            lookup_window_scroll(&snap, 3, 7, 200.0, 200.0),
-            (Some(front_scroll), false)
-        );
-        assert_eq!(
-            lookup_window_scroll(&snap, 3, 7, 50.0, 50.0),
-            (Some(back_scroll), false)
+            moved.lookup(3, 7, 200., 200., now).0.unwrap().identity,
+            back
         );
     }
 

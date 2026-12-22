@@ -375,7 +375,8 @@ unsafe extern "C" fn mouse_event_tap_callback(
                 return event;
             }
 
-            let max_age = resolve::max_scroll_age_ns();
+            let profiles = resolve::profile_info();
+            let max_age = profiles.max_scroll_age_ns;
             if max_age != 0
                 && let Some(age) = stale_age(
                     clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
@@ -388,14 +389,15 @@ unsafe extern "C" fn mouse_event_tap_callback(
             }
 
             let debug_enabled = crate::logger::enabled(crate::logger::LogLevel::Debug);
-            let dev_key = if debug_enabled || resolve::has_per_device_scroll_profiles() {
+            let dev_key = if debug_enabled || profiles.device_scroll {
                 device::device_from_cgevent(event)
             } else {
                 None
             };
-            let scroll = if debug_enabled
-                || dev_key.is_some_and(resolve::device_matches_scroll_profile)
-            {
+            let device_scroll =
+                dev_key.filter(|&device| resolve::device_matches_scroll_profile(device));
+            let cursor = app::needs_cursor_window_lookup();
+            let scroll = if debug_enabled || (cursor && device_scroll.is_some()) {
                 let loc = CGEventGetLocation(event);
                 let app_key = app::identity_at_point(loc.x, loc.y).or_else(app::active_identity);
                 log_debug!(
@@ -405,11 +407,11 @@ unsafe extern "C" fn mouse_event_tap_callback(
                     CGEventGetFlags(event)
                 );
                 resolve::resolve(dev_key, app_key).scroll()
-            } else if app::needs_cursor_window_lookup() {
+            } else if cursor {
                 let loc = CGEventGetLocation(event);
                 app::scroll_at_point_or_active(loc.x, loc.y)
             } else {
-                app::active_scroll()
+                app::active_scroll_for(device_scroll)
             };
             transform_wheel(event, scroll);
             log_debug!(
@@ -449,12 +451,15 @@ unsafe extern "C" fn mouse_event_tap_callback(
                 };
             }
             let epoch = buttons::epoch();
-            let dev_key = if resolve::has_per_device_profiles() || debug_enabled {
+            let profiles = resolve::profile_info();
+            let dev_key = if profiles.per_device || debug_enabled {
                 device::device_for_sender(id.sender)
             } else {
                 None
             };
-            let app_key = if app::needs_cursor_window_lookup() {
+            let app_key = if !profiles.per_app && !debug_enabled {
+                None
+            } else if app::needs_cursor_window_lookup() {
                 let loc = CGEventGetLocation(event);
                 app::identity_at_point(loc.x, loc.y).or_else(app::active_identity)
             } else {
@@ -632,7 +637,7 @@ pub(crate) fn start() -> thread::JoinHandle<()> {
         .spawn(move || unsafe {
             let _ = ffi::pthread_set_qos_class_self_np(ffi::QOS_CLASS_USER_INTERACTIVE, 0);
             device::start_plug_monitor();
-            if resolve::has_per_device_profiles() || crate::logger::enabled(crate::logger::LogLevel::Debug) {
+            if resolve::profile_info().per_device || crate::logger::enabled(crate::logger::LogLevel::Debug) {
                 device::ensure_enumerated();
             }
             let mut waiting_for_permission = false;
