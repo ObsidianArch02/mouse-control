@@ -270,10 +270,7 @@ fn log_button_event_diag(
     event: CGEventRef,
     button: i64,
     flags: CGEventFlags,
-) {
-    if !crate::logger::enabled(crate::logger::LogLevel::Debug) {
-        return;
-    }
+) -> u64 {
     unsafe {
         let io = ffi::CGEventCopyIOHIDEvent(event);
         if io.is_null() {
@@ -284,7 +281,7 @@ fn log_button_event_diag(
                 button_name(button),
                 flags
             );
-            return;
+            return 0;
         }
         let hid_btn = ffi::IOHIDEventGetIntegerValue(io, ffi::K_IOHID_EVENT_FIELD_BUTTON_NUMBER);
         let hid_mask = ffi::IOHIDEventGetIntegerValue(io, ffi::K_IOHID_EVENT_FIELD_BUTTON_MASK);
@@ -300,6 +297,7 @@ fn log_button_event_diag(
             sender,
             flags
         );
+        sender
     }
 }
 
@@ -429,9 +427,8 @@ unsafe extern "C" fn mouse_event_tap_callback(
         {
             let button = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER);
             let debug_enabled = crate::logger::enabled(crate::logger::LogLevel::Debug);
-            if debug_enabled {
-                log_button_event_diag(event_type, event, button, CGEventGetFlags(event));
-            }
+            let debug_sender = debug_enabled
+                .then(|| log_button_event_diag(event_type, event, button, CGEventGetFlags(event)));
             let Ok(button_u32) = u32::try_from(button) else {
                 return event;
             };
@@ -440,7 +437,7 @@ unsafe extern "C" fn mouse_event_tap_callback(
             }
 
             let id = buttons::ButtonId {
-                sender: device::sender_id(event),
+                sender: debug_sender.unwrap_or_else(|| device::sender_id(event)),
                 number: button_u32,
             };
             if event_type == K_CG_EVENT_OTHER_MOUSE_UP {
@@ -480,9 +477,11 @@ unsafe extern "C" fn mouse_event_tap_callback(
             }
             event
         } else {
-            let flags: CGEventFlags = CGEventGetFlags(event);
-            let button = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER);
-            log_button_event_diag(event_type, event, button, flags);
+            if crate::logger::enabled(crate::logger::LogLevel::Debug) {
+                let flags: CGEventFlags = CGEventGetFlags(event);
+                let button = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER);
+                log_button_event_diag(event_type, event, button, flags);
+            }
             event
         }
     }

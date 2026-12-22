@@ -193,10 +193,8 @@ pub(crate) struct CGRectFFI {
 unsafe extern "C" {
 
     #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn CGWindowListCopyWindowInfo(
-        option: u32,
-        relative_to_window: u32,
-    ) -> *const c_void;
+    pub(crate) fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32)
+    -> *const c_void;
 
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn CGRectMakeWithDictionaryRepresentation(
@@ -380,6 +378,8 @@ pub(crate) fn is_synthetic_scroll_marker(user_data: i64) -> bool {
     user_data == SYNTHETIC_MARKER || user_data == MOS_SYNTHETIC_MARKER
 }
 
+pub(crate) const KEY_DEVICE_USAGE: &str = "DeviceUsage";
+pub(crate) const KEY_DEVICE_USAGE_PAGE: &str = "DeviceUsagePage";
 pub(crate) const KEY_PRIMARY_USAGE_PAGE: &str = "PrimaryUsagePage";
 
 pub(crate) const KEY_PRODUCT: &str = "Product";
@@ -515,10 +515,11 @@ unsafe extern "C" {
     pub(crate) fn objc_msgSend_release(receiver: *mut AnyObject, selector: Sel);
 }
 
-pub(crate) const USAGE_PAGE_GENERIC_DESKTOP: i64 = 1;
+pub(crate) const USAGE_PAGE_GENERIC_DESKTOP: u32 = 1;
 
-pub(crate) const USAGE_GD_POINTER: i64 = 1;
+pub(crate) const USAGE_GD_POINTER: u32 = 1;
 
-pub(crate) const USAGE_GD_MOUSE: i64 = 2;
+pub(crate) const USAGE_GD_MOUSE: u32 = 2;
 
-pub(crate) const USAGE_GD_TRACKPAD: i64 = 5;
+pub(crate) const USAGE_PAGE_DIGITIZER: u32 = 13;
+pub(crate) const USAGE_DIG_TOUCH_PAD: u32 = 5;

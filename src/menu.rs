@@ -99,6 +99,7 @@ pub(crate) fn perform_reload_config() {
     buttons::release_all();
     let enabled = CONFIG.read().map(|c| c.mouse.enabled).unwrap_or(false);
     if enabled {
+        mouse::device::refresh_after_reload();
         mouse::start();
     } else {
         mouse::stop();

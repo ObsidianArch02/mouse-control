@@ -1,9 +1,9 @@
-use crate::ffi::{make_nsstring, nsstring_to_rust, CFRelease};
+use crate::ffi::{CFRelease, make_nsstring, nsstring_to_rust};
 use crate::mouse::ffi::*;
 use crate::{log_debug, log_info};
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -38,13 +38,12 @@ impl Device {
 }
 
 struct DeviceRegistry {
-
     client: *mut c_void,
 
     services: *mut c_void,
     devices: Vec<Device>,
     by_registry_id: HashMap<u64, DeviceKey>,
-    missed_senders: HashSet<u64>,
+    missed_senders: HashMap<u64, Instant>,
     scheduled_rl: Option<crate::mouse::ffi::CFRunLoopRef>,
 }
 
@@ -103,10 +102,10 @@ unsafe fn retire_hid_client(client: *mut c_void, rl: Option<crate::mouse::ffi::C
     };
     let source = hid_runloop_sync().0.lock().unwrap().retire_source;
     if let Some(src) = source {
-        RETIRE_QUEUE
-            .lock()
-            .unwrap()
-            .push(RetiredHidClient { client, runloop: rl });
+        RETIRE_QUEUE.lock().unwrap().push(RetiredHidClient {
+            client,
+            runloop: rl,
+        });
         unsafe {
             CFRunLoopSourceSignal(src);
             CFRunLoopWakeUp(rl);
@@ -137,6 +136,48 @@ fn hid_runloop_sync() -> &'static (Mutex<HidRunloopState>, Condvar) {
     })
 }
 
+/// IOHIDUsageTables.h. Generic Desktop usage 5 is a game pad.
+const POINTER_USAGES: [(u32, u32); 3] = [
+    (USAGE_PAGE_GENERIC_DESKTOP, USAGE_GD_POINTER),
+    (USAGE_PAGE_GENERIC_DESKTOP, USAGE_GD_MOUSE),
+    (USAGE_PAGE_DIGITIZER, USAGE_DIG_TOUCH_PAD),
+];
+
+/// Build autoreleased matching dictionaries inside the caller's pool.
+/// The manager can match any collection on a composite device. The event
+/// system client filters by primary page, then checks service conformance.
+unsafe fn pointer_matchers(manager: bool) -> *const c_void {
+    unsafe {
+        let array: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+        let page_key = make_nsstring(if manager {
+            KEY_DEVICE_USAGE_PAGE
+        } else {
+            KEY_PRIMARY_USAGE_PAGE
+        });
+        let usage_key = make_nsstring(KEY_DEVICE_USAGE);
+        for (page, usage) in POINTER_USAGES {
+            if !manager && (page, usage) == (USAGE_PAGE_GENERIC_DESKTOP, USAGE_GD_POINTER) {
+                continue; // Both Generic Desktop collections share a page.
+            }
+            let page_val: *mut AnyObject = msg_send![class!(NSNumber), numberWithInt: page as i32];
+            let dict: *mut AnyObject = msg_send![
+                class!(NSMutableDictionary),
+                dictionaryWithObject: page_val,
+                forKey: page_key
+            ];
+            if manager {
+                let usage_val: *mut AnyObject =
+                    msg_send![class!(NSNumber), numberWithInt: usage as i32];
+                let _: () = msg_send![dict, setObject: usage_val, forKey: usage_key];
+            }
+            let _: () = msg_send![array, addObject: dict];
+        }
+        CFRelease(page_key.cast());
+        CFRelease(usage_key.cast());
+        array.cast()
+    }
+}
+
 fn ensure_hid_runloop() -> Option<crate::mouse::ffi::CFRunLoopRef> {
     let pair = hid_runloop_sync();
     HID_MONITOR_THREAD.get_or_init(|| {
@@ -156,19 +197,7 @@ fn ensure_hid_runloop() -> Option<crate::mouse::ffi::CFRunLoopRef> {
                         return false;
                     }
 
-                    let page_key = make_nsstring(KEY_PRIMARY_USAGE_PAGE);
-                    let page_val: *mut AnyObject = msg_send![
-                        class!(NSNumber),
-                        numberWithInt: USAGE_PAGE_GENERIC_DESKTOP as i32
-                    ];
-                    let dict: *mut AnyObject = msg_send![
-                        class!(NSDictionary),
-                        dictionaryWithObject: page_val,
-                        forKey: page_key
-                    ];
-                    let arr: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: dict];
-                    IOHIDManagerSetDeviceMatchingMultiple(manager_obj, arr as *const c_void);
-                    CFRelease(page_key as *const c_void);
+                    IOHIDManagerSetDeviceMatchingMultiple(manager_obj, pointer_matchers(true));
 
                     let cb: Option<
                         unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
@@ -183,7 +212,7 @@ fn ensure_hid_runloop() -> Option<crate::mouse::ffi::CFRunLoopRef> {
                     );
                     IOHIDManagerRegisterDeviceRemovalCallback(
                         manager_obj,
-                        cb,
+                        Some(device_removed_callback),
                         std::ptr::null_mut(),
                     );
                     IOHIDManagerScheduleWithRunLoop(
@@ -237,7 +266,6 @@ fn ensure_hid_runloop() -> Option<crate::mouse::ffi::CFRunLoopRef> {
     state.runloop
 }
 
-
 fn registry() -> &'static Mutex<DeviceRegistry> {
     REGISTRY.get_or_init(|| {
         Mutex::new(DeviceRegistry {
@@ -245,7 +273,7 @@ fn registry() -> &'static Mutex<DeviceRegistry> {
             services: std::ptr::null_mut(),
             devices: Vec::new(),
             by_registry_id: HashMap::new(),
-            missed_senders: HashSet::new(),
+            missed_senders: HashMap::new(),
             scheduled_rl: None,
         })
     })
@@ -303,14 +331,7 @@ unsafe fn build_state() -> RegistryState {
             return state;
         }
 
-        let page_key = make_nsstring(KEY_PRIMARY_USAGE_PAGE);
-        let page_val: *mut AnyObject =
-            msg_send![class!(NSNumber), numberWithInt: USAGE_PAGE_GENERIC_DESKTOP as i32];
-        let dict: *mut AnyObject =
-            msg_send![class!(NSDictionary), dictionaryWithObject: page_val, forKey: page_key];
-        let arr: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: dict];
-        IOHIDEventSystemClientSetMatchingMultiple(client, arr as *const c_void);
-        CFRelease(page_key as *const c_void);
+        IOHIDEventSystemClientSetMatchingMultiple(client, pointer_matchers(false));
 
         std::thread::sleep(std::time::Duration::from_millis(30));
 
@@ -326,7 +347,6 @@ unsafe fn build_state() -> RegistryState {
 
         let services = IOHIDEventSystemClientCopyServices(client);
         if services.is_null() {
-
             log_info!("[device] no services returned");
             retire_hid_client(client, state.scheduled_rl.take());
             return state;
@@ -338,9 +358,10 @@ unsafe fn build_state() -> RegistryState {
         for i in 0..count {
             let service = CFArrayGetValueAtIndex(services, i) as *mut c_void;
 
-            let is_pointer = IOHIDServiceClientConformsTo(service, 1, USAGE_GD_POINTER as u32) != 0
-                || IOHIDServiceClientConformsTo(service, 1, USAGE_GD_MOUSE as u32) != 0
-                || IOHIDServiceClientConformsTo(service, 1, USAGE_GD_TRACKPAD as u32) != 0;
+            let is_pointer = !service.is_null()
+                && POINTER_USAGES
+                    .iter()
+                    .any(|&(page, usage)| IOHIDServiceClientConformsTo(service, page, usage) != 0);
             if !is_pointer {
                 continue;
             }
@@ -385,7 +406,8 @@ unsafe fn swap_state(new: RegistryState) {
         reg.services = new.services;
         reg.devices = new.devices;
         reg.by_registry_id = new.by_registry_id;
-        reg.missed_senders.clear();
+        reg.missed_senders
+            .retain(|_, time| time.elapsed() < SENDER_RETRY);
         reg.scheduled_rl = new.scheduled_rl;
         (old_client, old_services, old_rl)
     };
@@ -398,6 +420,8 @@ unsafe fn swap_state(new: RegistryState) {
 }
 
 unsafe fn rebuild_and_swap() -> usize {
+    static REBUILD: Mutex<()> = Mutex::new(());
+    let _guard = REBUILD.lock().unwrap();
     unsafe {
         let state = build_state();
         let count = state.devices.len();
@@ -430,7 +454,6 @@ pub(crate) fn connected_devices() -> Vec<DeviceIdentity> {
     {
         let empty = registry().lock().unwrap().devices.is_empty();
         if empty {
-
             for _ in 0..2 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 unsafe { rebuild_and_swap() };
@@ -469,6 +492,8 @@ static PLUG_CV: Condvar = Condvar::new();
 
 static PLUG_WORKER: OnceLock<()> = OnceLock::new();
 
+const SENDER_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_MISSES: usize = 256;
 const PLUG_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn notify_plug_signal() {
@@ -488,45 +513,64 @@ unsafe extern "C" fn device_change_callback(
     }
 }
 
+unsafe extern "C" fn device_removed_callback(
+    _ctx: *mut c_void,
+    _result: i32,
+    _sender: *mut c_void,
+    _device: *mut c_void,
+) {
+    if PLUG_MONITOR_ACTIVE.load(Ordering::Acquire) {
+        // The unplugged device may never send a matching up.
+        crate::mouse::buttons::release_all();
+        notify_plug_signal();
+    }
+}
+
 fn ensure_plug_worker() {
     PLUG_WORKER.get_or_init(|| {
         std::thread::Builder::new()
             .name("device-plug".into())
-            .spawn(|| loop {
-                let mut signal = PLUG_SIGNAL.lock().unwrap();
+            .spawn(|| {
                 loop {
-                    if !signal.pending {
-                        signal = PLUG_CV.wait(signal).unwrap();
-                        continue;
-                    }
-                    if let Some(last) = signal.last_run {
-                        let elapsed = last.elapsed();
-                        if elapsed < PLUG_DEBOUNCE {
-                            let remain = PLUG_DEBOUNCE - elapsed;
-                            let (s, _) = PLUG_CV.wait_timeout(signal, remain).unwrap();
-                            signal = s;
+                    let mut signal = PLUG_SIGNAL.lock().unwrap();
+                    loop {
+                        if !signal.pending {
+                            signal = PLUG_CV.wait(signal).unwrap();
                             continue;
                         }
+                        if let Some(last) = signal.last_run {
+                            let elapsed = last.elapsed();
+                            if elapsed < PLUG_DEBOUNCE {
+                                let remain = PLUG_DEBOUNCE - elapsed;
+                                let (s, _) = PLUG_CV.wait_timeout(signal, remain).unwrap();
+                                signal = s;
+                                continue;
+                            }
+                        }
+                        signal.pending = false;
+                        signal.last_run = Some(Instant::now());
+                        break;
                     }
-                    signal.pending = false;
-                    signal.last_run = Some(Instant::now());
-                    break;
+                    drop(signal);
+                    objc2::rc::autoreleasepool(|_| unsafe { handle_plug_event() });
                 }
-                drop(signal);
-                objc2::rc::autoreleasepool(|_| unsafe { handle_plug_event() });
             })
             .expect("failed to spawn device plug worker thread");
     });
 }
 
 unsafe fn handle_plug_event() {
+    if !PLUG_MONITOR_ACTIVE.load(Ordering::Acquire)
+        || !(crate::mouse::resolve::profile_info().per_device
+            || crate::logger::enabled(crate::logger::LogLevel::Debug))
+    {
+        return;
+    }
     let count = unsafe { rebuild_and_swap() };
     log_debug!(
         "[device] plug/unplug event: re-enumerated {} device(s).",
         count
     );
-
-    crate::mouse::buttons::release_all();
 }
 
 pub(crate) unsafe fn start_plug_monitor() {
@@ -538,8 +582,15 @@ pub(crate) unsafe fn start_plug_monitor() {
     }
 }
 
+pub(crate) fn refresh_after_reload() {
+    if PLUG_MONITOR_ACTIVE.load(Ordering::Acquire) {
+        notify_plug_signal();
+    }
+}
+
 pub(crate) unsafe fn detach_plug_monitor() {
     PLUG_MONITOR_ACTIVE.store(false, Ordering::Release);
+    PLUG_SIGNAL.lock().unwrap().pending = false;
 }
 
 unsafe fn lookup_service_index(reg: &DeviceRegistry, sender: u64) -> Option<usize> {
@@ -565,7 +616,9 @@ unsafe fn lookup_service_index(reg: &DeviceRegistry, sender: u64) -> Option<usiz
 pub(crate) fn sender_id(cg_event: CGEventRef) -> u64 {
     unsafe {
         let io = CGEventCopyIOHIDEvent(cg_event);
-        if io.is_null() { return 0; }
+        if io.is_null() {
+            return 0;
+        }
         let sender = IOHIDEventGetSenderID(io);
         CFRelease(io as *const c_void);
         sender
@@ -576,8 +629,10 @@ pub(crate) fn device_from_cgevent(cg_event: CGEventRef) -> Option<DeviceKey> {
     device_for_sender(sender_id(cg_event))
 }
 
-pub(crate) fn device_for_sender(sender:u64) -> Option<DeviceKey> {
-    if sender == 0 { return None; }
+pub(crate) fn device_for_sender(sender: u64) -> Option<DeviceKey> {
+    if sender == 0 {
+        return None;
+    }
     unsafe {
         let mut trigger_rebuild = false;
         {
@@ -585,13 +640,20 @@ pub(crate) fn device_for_sender(sender:u64) -> Option<DeviceKey> {
             if let Some(&key) = reg.by_registry_id.get(&sender) {
                 return Some(key);
             }
-            if !reg.missed_senders.contains(&sender) {
+            if reg
+                .missed_senders
+                .get(&sender)
+                .is_none_or(|time| time.elapsed() >= SENDER_RETRY)
+            {
                 if let Some(idx) = lookup_service_index(&reg, sender) {
                     let key = reg.devices[idx].key();
                     reg.by_registry_id.insert(sender, key);
                     return Some(key);
                 }
-                reg.missed_senders.insert(sender);
+                if reg.missed_senders.len() >= MAX_MISSES {
+                    reg.missed_senders.clear();
+                }
+                reg.missed_senders.insert(sender, Instant::now());
                 trigger_rebuild = true;
             }
         }
@@ -600,5 +662,47 @@ pub(crate) fn device_for_sender(sender:u64) -> Option<DeviceKey> {
             notify_plug_signal();
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn match_real_pointer_usages_without_game_pads() {
+        assert_eq!(POINTER_USAGES, [(1, 1), (1, 2), (13, 5)]);
+        assert!(!POINTER_USAGES.contains(&(1, 5)));
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let read = |dictionary, key| {
+                let key = make_nsstring(key);
+                let number = CFDictionaryGetValue(dictionary, key.cast());
+                CFRelease(key.cast());
+                assert!(!number.is_null());
+                let mut value = 0i32;
+                assert!(CFNumberGetValue(
+                    number,
+                    K_CF_NUMBER_INT_TYPE,
+                    (&mut value as *mut i32).cast()
+                ));
+                value as u32
+            };
+            let devices = pointer_matchers(true);
+            assert_eq!(CFArrayGetCount(devices), 3);
+            for (index, (page, usage)) in POINTER_USAGES.into_iter().enumerate() {
+                let dict = CFArrayGetValueAtIndex(devices, index as isize);
+                assert_eq!(read(dict, KEY_DEVICE_USAGE_PAGE), page);
+                assert_eq!(read(dict, KEY_DEVICE_USAGE), usage);
+            }
+            let services = pointer_matchers(false);
+            assert_eq!(CFArrayGetCount(services), 2);
+            assert_eq!(
+                read(CFArrayGetValueAtIndex(services, 0), KEY_PRIMARY_USAGE_PAGE),
+                1
+            );
+            assert_eq!(
+                read(CFArrayGetValueAtIndex(services, 1), KEY_PRIMARY_USAGE_PAGE),
+                13
+            );
+        });
     }
 }
