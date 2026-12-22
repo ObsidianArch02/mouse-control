@@ -17,7 +17,6 @@ use crate::{log_debug, log_info};
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{class, msg_send, sel};
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::sync::LazyLock;
@@ -170,7 +169,7 @@ static ACTIVE: LazyLock<Mutex<Active>> = LazyLock::new(|| {
 });
 static ACTIVE_REVISION: AtomicU64 = AtomicU64::new(1);
 thread_local! {
-    static LAST_SCROLL: Cell<Option<(u64,Option<DeviceKey>,ResolvedScroll)>> = const { Cell::new(None) };
+    static ACTIVE_SCROLLS: resolve::DeviceCache<ResolvedScroll> = const { resolve::DeviceCache::new() };
 }
 static PID_MAP: LazyLock<Mutex<HashMap<i32, CachedApp>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -206,18 +205,11 @@ pub(crate) fn active_identity() -> Option<AppIdentity> {
 
 pub(crate) fn active_scroll_for(device: Option<DeviceKey>) -> ResolvedScroll {
     let revision = ACTIVE_REVISION.load(Ordering::Acquire);
-    LAST_SCROLL.with(|cell| {
-        if let Some((version, key, scroll)) = cell.get()
-            && (version, key) == (revision, device)
-        {
-            return scroll;
-        }
-        let scroll = match device {
+    ACTIVE_SCROLLS.with(|cache| {
+        cache.lookup(revision, device, || match device {
             Some(_) => resolve::resolve(device, active_identity()).scroll(),
             None => ACTIVE.lock().unwrap().scroll,
-        };
-        cell.set(Some((revision, device, scroll)));
-        scroll
+        })
     })
 }
 

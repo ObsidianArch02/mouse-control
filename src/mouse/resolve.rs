@@ -122,9 +122,58 @@ impl ProfileInfo {
     }
 }
 
+// Thread-local, fixed-size cache for interleaved pointing devices. Cache
+// negative matches as well. The owner supplies the revision for its data.
+const DEVICE_SLOTS: usize = 4;
+type DeviceEntry<T> = Cell<Option<(Option<DeviceKey>, T)>>;
+
+pub(crate) struct DeviceCache<T: Copy> {
+    revision: Cell<u64>,
+    next: Cell<usize>,
+    entries: [DeviceEntry<T>; DEVICE_SLOTS],
+}
+
+impl<T: Copy> DeviceCache<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            revision: Cell::new(0),
+            next: Cell::new(0),
+            entries: [const { Cell::new(None) }; DEVICE_SLOTS],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lookup(
+        &self,
+        revision: u64,
+        device: Option<DeviceKey>,
+        get: impl FnOnce() -> T,
+    ) -> T {
+        if self.revision.get() != revision {
+            for entry in &self.entries {
+                entry.set(None);
+            }
+            self.next.set(0);
+            self.revision.set(revision);
+        }
+        for entry in &self.entries {
+            if let Some((key, value)) = entry.get()
+                && key == device
+            {
+                return value;
+            }
+        }
+        let value = get();
+        let index = self.next.get();
+        self.entries[index].set(Some((device, value)));
+        self.next.set((index + 1) % DEVICE_SLOTS);
+        value
+    }
+}
+
 thread_local! {
     static PROFILES: Cell<Option<(u64,ProfileInfo)>> = const { Cell::new(None) };
-    static LAST_DEVICE: Cell<Option<(u64,DeviceKey,bool)>> = const { Cell::new(None) };
+    static DEVICE_MATCHES: DeviceCache<bool> = const { DeviceCache::new() };
 }
 
 pub(crate) fn config_generation() -> u64 {
@@ -214,17 +263,10 @@ fn device_matches_scroll_profile_in(cfg: &Config, device: DeviceKey) -> bool {
 }
 
 pub(crate) fn device_matches_scroll_profile(device: DeviceKey) -> bool {
-    let generation = config_generation();
-    LAST_DEVICE.with(|cell| {
-        if let Some((cached, key, matched)) = cell.get()
-            && cached == generation
-            && device == key
-        {
-            return matched;
-        }
-        let matched = device_matches_scroll_profile_in(&CONFIG.read().unwrap(), device);
-        cell.set(Some((generation, device, matched)));
-        matched
+    DEVICE_MATCHES.with(|cache| {
+        cache.lookup(config_generation(), Some(device), || {
+            device_matches_scroll_profile_in(&CONFIG.read().unwrap(), device)
+        })
     })
 }
 
@@ -384,6 +426,23 @@ fn resolve_from(
 mod tests {
     use super::*;
     use crate::config::PartialPointerSection;
+
+    #[test]
+    fn interleaved_devices_cache_hits_and_misses_until_the_revision_changes() {
+        let cache = DeviceCache::new();
+        let keys = [None, Some((1, 1)), Some((1, 2)), Some((2, 1))];
+        for (i, key) in keys.iter().copied().enumerate() {
+            assert_eq!(cache.lookup(1, key, || i), i);
+        }
+        for (i, key) in keys.iter().copied().enumerate() {
+            assert_eq!(cache.lookup(1, key, || panic!("unexpected miss")), i);
+        }
+        assert_eq!(cache.lookup(1, Some((3, 1)), || 4), 4);
+        assert_eq!(cache.lookup(1, None, || 5), 5);
+        for key in keys {
+            assert_eq!(cache.lookup(2, key, || 6), 6);
+        }
+    }
 
     #[test]
     fn wildcard_only_falls_back_to_defaults() {
