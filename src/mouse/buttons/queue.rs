@@ -114,6 +114,13 @@ struct State {
 }
 
 impl State {
+    fn begin_press(&mut self, id: ButtonId) -> bool {
+        // If a timeout hid the original physical up, a new down supersedes
+        // that release even when the new profile leaves the button unmapped.
+        self.released.retain(|&released| released != id);
+        self.held.iter().any(|(held, _)| *held == id)
+    }
+
     fn flags(&self) -> CGEventFlags {
         self.held
             .iter()
@@ -153,13 +160,12 @@ impl Queue {
 
     pub(super) fn down(&self, id: ButtonId, key: PressedKey, delay_ms: u32, epoch: u64) -> bool {
         let mut state = self.state.lock().unwrap();
+        if state.begin_press(id) {
+            return true;
+        }
         if state.stopped || epoch != self.epoch() {
             return false;
         }
-        if state.held.iter().any(|(held, _)| *held == id) {
-            return true;
-        }
-        state.released.retain(|&released| released != id);
         if self.tx.len() + state.held.len() + 2 > MAX_PENDING {
             log_debug!("[buttons] queue full, passing through {id:?}");
             return false;
@@ -178,6 +184,10 @@ impl Queue {
         }
         state.held.push((id, key));
         true
+    }
+
+    pub(super) fn unmapped_down(&self, id: ButtonId) -> bool {
+        self.state.lock().unwrap().begin_press(id)
     }
 
     fn release(&self, state: &mut State, index: usize) {
@@ -326,6 +336,34 @@ mod tests {
         assert!(!q.up(A));
         assert!(q.up(ButtonId { sender: 0, ..B }));
         assert!(!q.up(B));
+        assert_eq!(drain(&q, &rx).len(), 2);
+    }
+
+    #[test]
+    fn unmapped_down_supersedes_a_missing_physical_up_after_reset() {
+        let (q, rx) = Queue::new();
+        assert!(press(&q, A, "left"));
+        assert!(q.unmapped_down(A)); // repeat of a held mapping
+        q.release_all();
+        assert!(!q.unmapped_down(A));
+        assert!(!q.up(A));
+        assert_eq!(
+            drain(&q, &rx),
+            [
+                key(K_VK_LEFT_ARROW, true, 0),
+                key(K_VK_LEFT_ARROW, false, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn old_epoch_passes_both_halves_of_a_new_click() {
+        let (q, rx) = Queue::new();
+        assert!(press(&q, A, "right"));
+        let epoch = q.epoch();
+        q.release_all();
+        assert!(!q.down(A, parse_action("ctrl+left").unwrap(), 0, epoch));
+        assert!(!q.up(A));
         assert_eq!(drain(&q, &rx).len(), 2);
     }
 

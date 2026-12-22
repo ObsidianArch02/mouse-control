@@ -463,9 +463,14 @@ unsafe extern "C" fn mouse_event_tap_callback(
                 app::active_identity()
             };
             let resolved = resolve::resolve(dev_key, app_key);
-            if let Some(&action) = resolved.button_map.get(&button_u32)
-                && buttons::handle_down(id, action, resolved.modifier_delay_ms, epoch)
-            {
+            let Some(&action) = resolved.button_map.get(&button_u32) else {
+                return if buttons::handle_unmapped_down(id) {
+                    std::ptr::null_mut()
+                } else {
+                    event
+                };
+            };
+            if buttons::handle_down(id, action, resolved.modifier_delay_ms, epoch) {
                 log_debug!(
                     "[mouse] button {}({}) mapped to {:?} (dev={:?})",
                     button,

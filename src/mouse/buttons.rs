@@ -329,10 +329,13 @@ pub(crate) fn start() {
         std::thread::Builder::new()
             .name("button-keys".into())
             .spawn(move || {
+                unsafe {
+                    let _ = ffi::pthread_set_qos_class_self_np(ffi::QOS_CLASS_USER_INTERACTIVE, 0);
+                }
                 let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
                 if source.is_null() {
-                    crate::log_info!("[buttons] cannot create private keyboard source");
-                    return;
+                    // CGEventCreateKeyboardEvent accepts a null source.
+                    crate::log_info!("[buttons] using system keyboard source");
                 }
                 while let Ok(job) = rx.recv() {
                     match job {
@@ -353,8 +356,10 @@ pub(crate) fn start() {
                         }
                     }
                 }
-                unsafe {
-                    crate::ffi::CFRelease(source);
+                if !source.is_null() {
+                    unsafe {
+                        crate::ffi::CFRelease(source);
+                    }
                 }
             })
             .expect("failed to spawn button keys worker thread");
@@ -381,6 +386,10 @@ pub(crate) fn handle_down(id: ButtonId, key: PressedKey, delay_ms: u32, epoch: u
 
 pub(crate) fn handle_up(id: ButtonId) -> bool {
     KEY_QUEUE.get().is_some_and(|q| q.up(id))
+}
+
+pub(crate) fn handle_unmapped_down(id: ButtonId) -> bool {
+    KEY_QUEUE.get().is_some_and(|q| q.unmapped_down(id))
 }
 
 pub(crate) fn release_all() {
