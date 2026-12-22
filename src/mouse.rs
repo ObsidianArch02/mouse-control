@@ -23,7 +23,9 @@ pub(crate) fn start() {
 pub(crate) fn stop() {
     let mut guard = MOUSE_THREAD.lock().unwrap();
     event_tap::stop();
-    if let Some(h) = guard.take() && h.join().is_err() {
+    if let Some(h) = guard.take()
+        && h.join().is_err()
+    {
         log_info!("Mouse tap stopped unexpectedly.");
     }
     buttons::release_all();

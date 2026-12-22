@@ -83,9 +83,7 @@ pub(crate) fn dispatch(args: &[String]) -> DispatchResult {
             }
             DispatchResult::Exit(cmd_status())
         }
-        Ok(ParsedCommand::Sign { identity }) => {
-            DispatchResult::Exit(cmd_sign(identity.as_deref()))
-        }
+        Ok(ParsedCommand::Sign { identity }) => DispatchResult::Exit(cmd_sign(identity.as_deref())),
         Ok(ParsedCommand::Version) => {
             println!("mouse-control {}", env!("CARGO_PKG_VERSION"));
             DispatchResult::Exit(0)
@@ -116,9 +114,9 @@ fn parse_args(args: &[String]) -> Result<ParsedCommand, String> {
 
     match first {
         "run" => parse_run_flags(&args[1..]).map(ParsedCommand::Run),
-        "status" => parse_status_flags(&args[1..]).map(|config_path| ParsedCommand::Status {
-            config_path,
-        }),
+        "status" => {
+            parse_status_flags(&args[1..]).map(|config_path| ParsedCommand::Status { config_path })
+        }
         "sign" => parse_sign_flags(&args[1..]).map(|identity| ParsedCommand::Sign { identity }),
         "install" | "uninstall" => Ok(ParsedCommand::RemovedInstall(first.to_string())),
         "--version" | "version" => {
@@ -411,11 +409,15 @@ fn cmd_status() -> i32 {
     let exe_canon = exe.canonicalize().unwrap_or_else(|_| exe.clone());
     let p = display(&exe_canon);
     let v = env!("CARGO_PKG_VERSION");
-    println!("{}", tf("service.status_this", &[("path", &p), ("version", v)]));
+    println!(
+        "{}",
+        tf("service.status_this", &[("path", &p), ("version", v)])
+    );
 
     let cfg_path = config::resolved_config_path();
     let cfg_disp = display(&cfg_path);
-    let errors = if matches!(cfg_path.symlink_metadata(),Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+    let errors = if matches!(cfg_path.symlink_metadata(),Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
         None
     } else {
         Some(config::read_config(&cfg_path).err().unwrap_or_default())
@@ -441,7 +443,10 @@ fn cmd_status() -> i32 {
     match probe_instance_lock() {
         LockState::Running(Some(pid)) => {
             let pid_str = pid.to_string();
-            println!("{}", tf("service.status_instance_running", &[("pid", &pid_str)]));
+            println!(
+                "{}",
+                tf("service.status_instance_running", &[("pid", &pid_str)])
+            );
         }
         LockState::Running(None) => {
             println!("{}", tf("service.status_instance_running", &[("pid", "?")]));
@@ -556,7 +561,10 @@ fn designated_requirement(path: &Path) -> Option<String> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines().skip_while(|l| !l.contains("designated")).peekable();
+    let mut lines = text
+        .lines()
+        .skip_while(|l| !l.contains("designated"))
+        .peekable();
     lines.peek()?;
     let joined = lines.map(str::trim).collect::<Vec<_>>().join(" ");
     Some(joined)

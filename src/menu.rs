@@ -3,7 +3,7 @@ use objc2::{class, msg_send};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use crate::config::{reload_config, set_enabled_and_persist, CONFIG};
+use crate::config::{CONFIG, reload_config, set_enabled_and_persist};
 use crate::ffi::*;
 use crate::i18n::t;
 use crate::log_info;
@@ -68,7 +68,6 @@ pub(crate) extern "C" fn handle_mouse_enable_toggle(
     }
     resolve::invalidate_cache();
     if enable {
-
         if !has_accessibility_permission() {
             request_accessibility_permission();
             log_info!(

@@ -1,7 +1,7 @@
 use crate::log_info;
 use objc2::msg_send;
 use objc2::runtime::{AnyObject, Sel};
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {

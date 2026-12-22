@@ -16,7 +16,7 @@ use menu::*;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, sel};
 use objc2_foundation::NSSize;
-use std::ffi::{c_void, CString};
+use std::ffi::{CString, c_void};
 
 fn init_app() {
     unsafe {
@@ -44,7 +44,6 @@ fn setup_status_bar() {
         let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
         let image: *mut AnyObject = msg_send![image, initWithData: nsdata];
         if !image.is_null() {
-
             let icon_size: f64 = msg_send![status_bar, thickness];
             let aspect: f64 = 162.0 / 128.0;
             let _: () = msg_send![image, setSize: NSSize::new(icon_size * aspect, icon_size)];
@@ -178,7 +177,9 @@ fn main() {
     let _instance_lock = match service::acquire_instance_lock() {
         Ok(lock) => lock,
         Err(pid) => {
-            let pid_str = pid.map(|p| p.to_string()).unwrap_or_else(|| "?".to_string());
+            let pid_str = pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "?".to_string());
             eprintln!("{}", tf("service.already_running", &[("pid", &pid_str)]));
             std::process::exit(0);
         }
@@ -213,13 +214,14 @@ fn main() {
     refresh_menu_titles();
 
     for error in config::startup_errors() {
-        log_info!("{}: {error}. Mouse control disabled until a valid reload.",
-            config::resolved_config_path().display());
+        log_info!(
+            "{}: {error}. Mouse control disabled until a valid reload.",
+            config::resolved_config_path().display()
+        );
     }
 
     let mouse_enabled = CONFIG.read().map(|c| c.mouse.enabled).unwrap_or(false);
     if mouse_enabled {
-
         if !has_accessibility_permission() {
             request_accessibility_permission();
             log_info!(
